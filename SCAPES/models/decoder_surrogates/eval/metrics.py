@@ -1,4 +1,5 @@
 """Distances between a decoded atom and the real one, per item: multi-resolution STFT, log mel, and the silence mask."""
+import numpy as np
 import torch
 import torchaudio
 
@@ -46,3 +47,29 @@ def log_mel_distance(pred, ref) -> torch.Tensor:
 # True for the items whose RMS is at least thresh (silent items are left out of the validation) -> bool [N]
 def active_mask(ref, thresh=1e-3) -> torch.Tensor:
     return ref.pow(2).mean(-1).sqrt() >= thresh
+
+
+# scale-invariant SNR in dB per item [N]: the zero-mean prediction projected on the zero-mean reference
+def si_sdr(pred, ref) -> torch.Tensor:
+    pred = pred - pred.mean(-1, keepdim=True)
+    ref = ref - ref.mean(-1, keepdim=True)
+    alpha = (pred * ref).sum(-1, keepdim=True) / ref.pow(2).sum(-1, keepdim=True)
+    target = alpha * ref
+    noise = pred - target
+    return 10 * torch.log10(target.pow(2).sum(-1) / (noise.pow(2).sum(-1) + 1e-12))
+
+
+# mean of the values with a 95 % interval from resampling the blocks (files) with replacement: {"mean", "lo", "hi"}
+def block_bootstrap(values, blocks, n_boot=1000, seed=0) -> dict:
+    values = np.asarray(values, dtype=np.float64)
+    blocks = np.asarray(blocks)
+    labels = np.unique(blocks)
+    sums = {b: values[blocks == b].sum() for b in labels}
+    counts = {b: int((blocks == b).sum()) for b in labels}
+    rng = np.random.default_rng(seed)
+    stats = []
+    for _ in range(n_boot):
+        pick = rng.choice(labels, size=len(labels), replace=True)
+        stats.append(sum(sums[b] for b in pick) / sum(counts[b] for b in pick))
+    return {"mean": float(values.mean()), "lo": float(np.percentile(stats, 2.5)),
+            "hi": float(np.percentile(stats, 97.5))}
