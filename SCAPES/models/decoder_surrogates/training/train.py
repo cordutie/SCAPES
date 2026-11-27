@@ -1,4 +1,5 @@
-"""Trainer of the surrogate, spectral stage: batches from the cache, validation, checkpoints, resume and stop rules."""
+"""Trainer of the surrogate: spectral stage (stage 1) and adversarial stage (stage 2), with validation, checkpoints,
+resume and the stop rules."""
 import argparse
 import csv
 import json
@@ -11,8 +12,12 @@ import torch
 
 from ..data.cache import AtomCache
 from ..data.splits import subset_items
+from ..discriminators.mpd import MultiPeriodDiscriminator
+from ..discriminators.mrd import MultiResolutionDiscriminator
 from ..eval.metrics import active_mask, log_mel_distance, mr_stft_distance
 from ..export import git_commit
+from ..losses.adversarial import (discriminator_adv, discriminator_total, feature_matching, generator_adv,
+                                  generator_total)
 from ..losses.spectral import SpectralLoss
 from ..m2l_surrogate import build_model
 
@@ -21,6 +26,9 @@ HISTORY_FIELDS = ["step", "wall_s", "loss", "sc", "logmag", "mel", "phase", "g_a
 VAL_FIELDS = ["step", "wall_s", "val_loss", "val_mrstft", "val_logmel", "n_active"]
 VAL_FILE_FIELDS = ["step", "file", "val_mrstft"]
 VAL_CHUNK = 64          # validation items per batch, for the loss
+ABORT_MRSTFT = 1.5      # abort: val_mrstft above this times its step-0 value ...
+ABORT_COUNT = 5         # ... at this many validations in a row, or ...
+ABORT_D_LOSS = 0.05     # ... the mean d_loss of the last ABORT_COUNT validation intervals below this
 
 
 # appends one row to a csv file, with the header when the file is new
@@ -94,20 +102,102 @@ def validate(model, loss_fn, cache, items, teacher=None):
             "per_file": {k: sum(v) / len(v) for k, v in per_file.items()}}
 
 
-# the training run: config, out_dir, init (a checkpoint for the weights only), resume (from last.pt). Returns done.json
+# one spectral step: loss against the target, update of the model
+def spectral_step(model, opt, loss_fn, z, target):
+    losses = loss_fn(model(z), target)
+    opt.zero_grad(set_to_none=True)
+    losses["total"].backward()
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"))
+    opt.step()
+    out = {k: v.detach() for k, v in losses.items()}
+    out["loss"], out["grad_norm"] = out.pop("total"), grad_norm
+    return out
+
+
+# the discriminators: a multi-period and a multi-resolution one, as a pair
+def make_discriminators(device, state=None):
+    mpd = MultiPeriodDiscriminator().to(device)
+    mrd = MultiResolutionDiscriminator().to(device)
+    if state is not None:
+        mpd.load_state_dict(state["mpd"])
+        mrd.load_state_dict(state["mrd"])
+    return mpd, mrd
+
+
+# the state of the discriminators, for a checkpoint
+def disc_state(nets):
+    mpd, mrd = nets
+    return {"mpd": mpd.state_dict(), "mrd": mrd.state_dict()}
+
+
+# one adversarial step: a discriminator step on the target and the generated audio, then a generator step
+def gan_step(model, nets, opt_g, opt_d, loss_fn, z, target, device):
+    mpd, mrd = nets
+    d_params = list(mpd.parameters()) + list(mrd.parameters())
+    # bfloat16 only for the multi-period discriminators, and only on CUDA; everything else float32
+    amp = torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda")
+    with torch.no_grad():
+        fake = model(z)
+    with amp:
+        r_mpd, _ = mpd(target)
+        f_mpd, _ = mpd(fake)
+    r_mpd = [x.float() for x in r_mpd]
+    f_mpd = [x.float() for x in f_mpd]
+    r_mrd, _ = mrd(target)
+    f_mrd, _ = mrd(fake)
+    d_loss = discriminator_total(discriminator_adv(r_mpd, f_mpd), discriminator_adv(r_mrd, f_mrd))
+    opt_d.zero_grad(set_to_none=True)
+    d_loss.backward()
+    grad_norm_d = torch.nn.utils.clip_grad_norm_(d_params, float("inf"))
+    opt_d.step()
+
+    # generator: spectral loss, adversarial hinge and feature matching against the real features (no gradient)
+    pred = model(z)
+    losses = loss_fn(pred, target)
+    with torch.no_grad():
+        with amp:
+            _, r_mpd_feats = mpd(target)
+        _, r_mrd_feats = mrd(target)
+    with amp:
+        f_mpd_logits, f_mpd_feats = mpd(pred)
+    f_mrd_logits, f_mrd_feats = mrd(pred)
+    mpd_adv = generator_adv([x.float() for x in f_mpd_logits])
+    mrd_adv = generator_adv(f_mrd_logits)
+    mpd_fm = feature_matching([[x.float() for x in f] for f in r_mpd_feats],
+                              [[x.float() for x in f] for f in f_mpd_feats])
+    mrd_fm = feature_matching(r_mrd_feats, f_mrd_feats)
+    g_total = generator_total(losses["mel"], losses["sc"] + losses["logmag"], mpd_adv, mrd_adv, mpd_fm, mrd_fm)
+    opt_g.zero_grad(set_to_none=True)
+    g_total.backward()
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"))
+    opt_g.step()
+    return {"loss": g_total.detach(), "sc": losses["sc"].detach(), "logmag": losses["logmag"].detach(),
+            "mel": losses["mel"].detach(), "g_adv": (mpd_adv + 0.1 * mrd_adv).detach(),
+            "g_fm": (mpd_fm + 0.1 * mrd_fm).detach(), "d_loss": d_loss.detach(), "grad_norm": grad_norm,
+            "grad_norm_d": grad_norm_d}
+
+
+# the training run: config, out_dir, init (a checkpoint for the weights; the discriminators too in stage gan),
+# resume (from last.pt). Returns the done.json content.
 def train(config: dict, out_dir, init=None, resume=False) -> dict:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     tr, da = config["train"], config["data"]
-    if tr["stage"] != "spectral":
-        raise NotImplementedError("the gan stage is built in phase 7")
+    gan = tr["stage"] == "gan"
+    if tr["stage"] not in ("spectral", "gan"):
+        raise ValueError(f"stage must be spectral or gan, not {tr['stage']!r}")
     if tr["phase_weight"] != 0:
         raise NotImplementedError("the phase loss is built in phase 13")
+    if gan and init is None and not resume:
+        raise ValueError("the gan stage starts from a checkpoint: give init")
     if not (out / "config.json").exists():
         (out / "config.json").write_text(json.dumps(config, indent=1))
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if tr["device"] == "auto" else tr["device"])
     torch.manual_seed(tr["seed"])
     gen = torch.Generator().manual_seed(tr["seed"])
+    if gan and device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     env = {"torch": torch.__version__, "cuda": torch.cuda.is_available(), "device": str(device),
            "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else None,
            "git_commit": git_commit(), "python": sys.version.split()[0]}
@@ -127,30 +217,46 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
     if da["target"] == "teacher_then_real" and da["switch_step"] is None:
         raise ValueError("teacher_then_real needs data.switch_step")
 
-    # model, optimiser and the state of the schedule and the patience
+    # model, optimisers and the state of the schedule and the patience
     model = build_model(config["model"]).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=tr["lr"], betas=tuple(tr["betas"]))
-    state = {"lr": tr["lr"], "best": math.inf, "best_step": -1, "wait": 0, "lr_wait": 0}
+    nets, opt_d = None, None
+    state = {"lr": tr["lr"], "best": math.inf, "best_step": -1, "wait": 0, "lr_wait": 0,
+             "mrstft0": None, "mrstft_high": 0, "d_intervals": [], "d_sum": 0.0, "d_count": 0}
     step = 0
     if resume:
         ck = torch.load(out / "last.pt", map_location="cpu", weights_only=True)
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["optimizer"])
         state, step = ck["state"], ck["step"]
+        if gan:
+            nets = make_discriminators(device, ck["discriminators"])
+            opt_d = torch.optim.AdamW([p for n in nets for p in n.parameters()], lr=tr["lr"],
+                                      betas=tuple(tr["betas"]))
+            opt_d.load_state_dict(ck["optimizer_d"])
     elif init is not None:
         ck = torch.load(init, map_location="cpu", weights_only=True)
         model.load_state_dict(ck["model"])
+        if gan:
+            if "discriminators" not in ck and not tr["new_discriminators"]:
+                raise ValueError(f"{init} has no discriminators: set train.new_discriminators to start new ones")
+            nets = make_discriminators(device, None if tr["new_discriminators"] else ck["discriminators"])
     else:
         # per latent channel over the training items
         z = train_cache.latent[train_items].float()
         model.set_normalisation(z.mean((0, 2)), z.std((0, 2)).clamp(min=1e-6))
+    if gan and nets is None:
+        nets = make_discriminators(device)
+    if gan and opt_d is None:
+        opt_d = torch.optim.AdamW([p for n in nets for p in n.parameters()], lr=tr["lr"],
+                                  betas=tuple(tr["betas"]))
     loss_fn = SpectralLoss().to(device)
 
     t0 = time.time()
     done_reason, last_val_step = None, -1
     peak = lambda: torch.cuda.max_memory_allocated() / 2 ** 30 if device.type == "cuda" else 0.0
 
-    # validation (before the first step of a fresh run, and then every eval_every steps and at the end)
+    # validation (also at step 0 of a fresh run; then every eval_every steps and at the end)
     def run_validation(step_now):
         nonlocal last_val_step
         v = validate(model, loss_fn, val_cache, val_items, teacher_va)
@@ -160,15 +266,21 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
                                                  "val_logmel": v["val_logmel"], "n_active": v["n_active"]})
         for name, d in sorted(v["per_file"].items()):
             append_row(out / "val_files.csv", VAL_FILE_FIELDS, {"step": step_now, "file": name, "val_mrstft": d})
-        # best.pt holds the lowest validation loss so far (the caller updates state["best"] after this)
-        if v["val_loss"] < state["best"]:
-            save_torch(out / "best.pt", {"config": config, "model": model.state_dict(), "step": step_now,
-                                         "val_loss": v["val_loss"]})
+        # best.pt holds the lowest validation loss so far; in stage gan only after step 0
+        if v["val_loss"] < state["best"] and (not gan or step_now > 0):
+            payload = {"config": config, "model": model.state_dict(), "step": step_now, "val_loss": v["val_loss"]}
+            if gan:
+                payload["discriminators"] = disc_state(nets)
+            save_torch(out / "best.pt", payload)
         return v
 
     def save_last(step_now, val_loss):
-        save_torch(out / "last.pt", {"config": config, "model": model.state_dict(), "optimizer": opt.state_dict(),
-                                     "state": state, "step": step_now, "val_loss": val_loss})
+        payload = {"config": config, "model": model.state_dict(), "optimizer": opt.state_dict(),
+                   "state": state, "step": step_now, "val_loss": val_loss}
+        if gan:
+            payload["discriminators"] = disc_state(nets)
+            payload["optimizer_d"] = opt_d.state_dict()
+        save_torch(out / "last.pt", payload)
 
     def finish(reason):
         best = state["best"] if math.isfinite(state["best"]) else None
@@ -181,7 +293,9 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
         return finish("stop_file")
     if not resume:
         v = run_validation(step)
-        state["best"], state["best_step"] = v["val_loss"], 0
+        state["mrstft0"] = v["val_mrstft"]
+        if not gan:
+            state["best"], state["best_step"] = v["val_loss"], 0
         save_last(step, v["val_loss"])
 
     # the training loop
@@ -192,7 +306,7 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
         if (time.time() - t0) / 60 >= tr["max_minutes"]:
             done_reason = "max_minutes"
             break
-        # one spectral step on a batch drawn uniformly from the training items
+        # one step on a batch drawn uniformly from the training items
         pick = train_items[torch.randint(len(train_items), (tr["batch"],), generator=gen).to(device)]
         z, y = train_cache.batch(pick)
         if da["latent_noise"] > 0:
@@ -201,22 +315,29 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
         target = teacher_batch(teacher_tr, pick) if use_teacher else y
         for g in opt.param_groups:
             g["lr"] = lr_at(tr, state, step)
-        losses = loss_fn(model(z), target)
-        opt.zero_grad(set_to_none=True)
-        losses["total"].backward()
-        losses = {k: v.detach() for k, v in losses.items()}
-        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"))
-        opt.step()
+        if gan:
+            for g in opt_d.param_groups:
+                g["lr"] = lr_at(tr, state, step)
+            out_step = gan_step(model, nets, opt, opt_d, loss_fn, z, target, device)
+        else:
+            out_step = spectral_step(model, opt, loss_fn, z, target)
         step += 1
-        loss_value = float(losses["total"])
+        loss_value = float(out_step["loss"])
         if not math.isfinite(loss_value):
             done_reason = "nan"
             break
+        if gan:
+            state["d_sum"] += float(out_step["d_loss"])
+            state["d_count"] += 1
         if step % tr["log_every"] == 0 or step == tr["max_steps"]:
-            append_row(out / "history.csv", HISTORY_FIELDS, {
-                "step": step, "wall_s": round(time.time() - t0, 1), "loss": loss_value,
-                "sc": float(losses["sc"]), "logmag": float(losses["logmag"]), "mel": float(losses["mel"]),
-                "grad_norm": float(grad_norm), "lr": opt.param_groups[0]["lr"], "gpu_peak_gb": peak()})
+            row = {"step": step, "wall_s": round(time.time() - t0, 1), "loss": loss_value,
+                   "sc": float(out_step["sc"]), "logmag": float(out_step["logmag"]), "mel": float(out_step["mel"]),
+                   "grad_norm": float(out_step["grad_norm"]), "lr": opt.param_groups[0]["lr"],
+                   "gpu_peak_gb": peak()}
+            if gan:
+                row.update({"g_adv": float(out_step["g_adv"]), "g_fm": float(out_step["g_fm"]),
+                            "d_loss": float(out_step["d_loss"]), "grad_norm_d": float(out_step["grad_norm_d"])})
+            append_row(out / "history.csv", HISTORY_FIELDS, row)
             if (out / "STOP").exists():
                 save_last(step, state["best"])
                 done_reason = "stop_file"
@@ -235,7 +356,10 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
                 state["lr"] = max(state["lr"] * tr["lr_factor"], tr["min_lr"])
                 state["lr_wait"] = 0
             save_last(step, v["val_loss"])
-            if tr["schedule"] == "plateau" and state["wait"] >= tr["patience"]:
+            if gan and abort_rule(state, v):
+                done_reason = "abort"
+                break
+            if tr["schedule"] == "plateau" and state["wait"] >= tr["patience"] and not gan:
                 done_reason = "patience"
                 break
 
@@ -244,6 +368,20 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
         v = run_validation(step)
         save_last(step, v["val_loss"])
     return finish(done_reason)
+
+
+# the abort rule of stage gan, checked at each validation: val_mrstft too high 5 times in a row, or the mean d_loss
+# of the last 5 validation intervals too low. Returns True to abort.
+def abort_rule(state, v):
+    if state["mrstft0"] is not None and v["val_mrstft"] > ABORT_MRSTFT * state["mrstft0"]:
+        state["mrstft_high"] += 1
+    else:
+        state["mrstft_high"] = 0
+    interval = state["d_sum"] / max(state["d_count"], 1)
+    state["d_intervals"] = (state["d_intervals"] + [interval])[-ABORT_COUNT:]
+    state["d_sum"], state["d_count"] = 0.0, 0
+    d_low = len(state["d_intervals"]) == ABORT_COUNT and sum(state["d_intervals"]) / ABORT_COUNT < ABORT_D_LOSS
+    return state["mrstft_high"] >= ABORT_COUNT or d_low
 
 
 # --set a.b=v: v is parsed as JSON, otherwise it is a string
@@ -258,7 +396,7 @@ def set_value(config, assignment):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Train the surrogate (spectral stage).")
+    p = argparse.ArgumentParser(description="Train the surrogate (spectral or adversarial stage).")
     p.add_argument("--config", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--init", default=None)
