@@ -189,7 +189,11 @@ def record_splits(cache_root, data_dir, dataset, split_by, exclude, splits):
         lists = split_files(names, exclude=exclude)
     else:
         lists = {s: [n for n in names if Path(n).name not in set(exclude)] for s in splits}
-    record[dataset] = {"split_by": split_by, "excluded": sorted(exclude), "splits": {k: lists[k] for k in splits}}
+    # keep the splits written by earlier calls for the same dataset (dataset, dense and random runs)
+    entry = record.get(dataset, {"split_by": split_by, "excluded": sorted(exclude), "splits": {}})
+    entry["split_by"], entry["excluded"] = split_by, sorted(exclude)
+    entry["splits"].update({k: lists[k] for k in splits})
+    record[dataset] = entry
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(record, indent=1))
 
