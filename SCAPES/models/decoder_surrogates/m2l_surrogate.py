@@ -1,0 +1,85 @@
+"""The surrogate network: music2latent latents of one atom in, the audible samples of one channel out."""
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+
+from .blocks.convnext import ConvNeXtBlock
+from .geometry import AtomSpec, LATENT_DIM, LATENT_SAMPLES
+from .heads.istft_head import ISTFTHead
+
+
+@dataclass
+class SurrogateConfig:
+    family: str = "convnext"
+    dim: int = 384
+    depth: int = 8
+    n_fft: int = 2048
+    hop: int = 512
+    context: bool = True
+    new_latents: int = 2
+
+
+# weights: trunc-normal with std 0.02 for linear and conv layers, zero biases
+def init_weights(module):
+    if isinstance(module, (nn.Linear, nn.Conv1d)):
+        nn.init.trunc_normal_(module.weight, std=0.02)
+        if module.bias is not None:
+            nn.init.zeros_(module.bias)
+
+
+class M2LSurrogate(nn.Module):
+    def __init__(self, cfg: SurrogateConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.spec = AtomSpec(new_latents=cfg.new_latents)
+        d = cfg.dim
+        self.r = LATENT_SAMPLES // cfg.hop                                  # STFT frames per latent
+        self.register_buffer("mean", torch.zeros(LATENT_DIM))
+        self.register_buffer("std", torch.ones(LATENT_DIM))
+        self.inp = nn.Conv1d(LATENT_DIM, d, kernel_size=7, padding=3)
+        self.latent_block = ConvNeXtBlock(d, cfg.depth)
+        self.up = nn.Linear(d, self.r * d)                                  # latent rate to frame rate
+        self.up_norm = nn.LayerNorm(d)
+        self.blocks = nn.ModuleList([ConvNeXtBlock(d, cfg.depth) for _ in range(cfg.depth)])
+        self.out_norm = nn.LayerNorm(d)
+        self.head = ISTFTHead(d, cfg.n_fft, cfg.hop)
+        self.apply(init_weights)
+
+    # latent statistics per channel, used to standardise the raw latents inside forward
+    def set_normalisation(self, mean, std):
+        self.mean.copy_(torch.as_tensor(mean, dtype=self.mean.dtype))
+        self.std.copy_(torch.as_tensor(std, dtype=self.std.dtype))
+
+    # z [B, 64, A] raw latents -> audible samples [B, M]; with return_spec also the audible frames of S
+    def forward(self, z, return_spec=False):
+        M = self.spec.audible_samples
+        x = (z - self.mean[None, :, None]) / self.std[None, :, None]
+        if not self.cfg.context:
+            x = x[..., 4:]                                                  # only the new latents (all audible)
+        h = self.latent_block(self.inp(x))                                  # [B, d, A]
+        B, d, A = h.shape
+        h = self.up(h.transpose(1, 2)).reshape(B, A * self.r, d)           # [B, F, d]
+        h = self.up_norm(h).transpose(1, 2)                                 # [B, d, F]
+        for block in self.blocks:
+            h = block(h)
+        h = self.out_norm(h.transpose(1, 2)).transpose(1, 2)
+        wave, S = self.head(h)
+        wave = wave[..., -M:]
+        if return_spec:
+            frames = M // self.cfg.hop
+            return wave, S[..., -frames:]
+        return wave
+
+    # z [B, 128, A]: the two channels, each through the same network -> [B, 2, M]
+    def decode_stereo(self, z):
+        return torch.stack([self.forward(z[:, :LATENT_DIM]), self.forward(z[:, LATENT_DIM:])], dim=1)
+
+
+# a model from a SurrogateConfig or a dict (which may give only some of its fields)
+def build_model(cfg) -> M2LSurrogate:
+    if isinstance(cfg, dict):
+        cfg = SurrogateConfig(**cfg)
+    if cfg.family != "convnext":
+        raise ValueError(f"family {cfg.family!r} is not built yet")
+    return M2LSurrogate(cfg)
