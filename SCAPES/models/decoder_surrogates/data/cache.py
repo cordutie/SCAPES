@@ -1,6 +1,7 @@
 """Latent cache: audio files -> 44.1 kHz streams -> one music2latent latent per channel-atom, one file per split."""
 import argparse
 import json
+import math
 from pathlib import Path
 
 import soundfile as sf
@@ -139,12 +140,21 @@ class AtomCache:
         d = torch.load(path, map_location="cpu", weights_only=True, mmap=self.device.type == "cpu")
         self.spec = AtomSpec(**d["spec"])
         self.streams = d["streams"]
+        # a large cache keeps its audio and latents in raw float16 files beside it (data/mini_cache.py): map them
+        for key in ("audio", "latent"):
+            if isinstance(d[key], dict):
+                shape = d[key]["shape"]
+                d[key] = torch.from_file(str(Path(path).parent / d[key]["file"]), shared=False,
+                                         size=math.prod(shape), dtype=torch.float16).reshape(shape)
         self.audio = d["audio"].to(self.device)
         self.latent = d["latent"].to(self.device)
         self.stream = d["stream"].to(self.device)
         self.starts = d["starts"].to(self.device)
         # index of the first item of each stream, so channels_of can find the other channels of an atom
         counts = torch.bincount(d["stream"], minlength=len(self.streams)).tolist()
+        # where the stream of each stream index ends in the audio
+        self.ends = torch.tensor([s.get("offset", 0) + s.get("length", 0) for s in self.streams],
+                                 dtype=torch.int64, device=self.device)
         self.first = [0]
         for n in counts[:-1]:
             self.first.append(self.first[-1] + n)

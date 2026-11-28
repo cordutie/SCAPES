@@ -1,4 +1,4 @@
-"""Trains every decoder of configs/decoders.json: first all of them on MTGHQ (phase base), then each one, from its base,
+"""Trains every decoder of configs/decoders.json: first all of them on mtgjamhq-mini (phase base), then each one, from its base,
 on microtex and, independently, on glitchi.
 
     python -m SCAPES.models.decoder_surrogates.training.pipeline --runs DIR --cache-root DIR --store DIR
@@ -24,7 +24,7 @@ from pathlib import Path
 PACKAGE = Path(__file__).resolve().parents[1]
 REPOSITORY = PACKAGE.parents[2]
 MODULE = "SCAPES.models.decoder_surrogates"
-BASE_SET = "MTGHQ"
+BASE_SET = "mtgjamhq-mini"
 PHASES = ("base", "microtex", "glitchi")
 FINISHED = ("patience",)
 CHECK = {"train.max_steps": 6, "train.eval_every": 3, "train.batch": 2, "data.val_items": 8}
@@ -59,7 +59,7 @@ def stage_command(a, name, phase, stage, out, finished_stages):
     return cmd + ["--set"] + [f"{k}={json.dumps(v)}" for k, v in sets.items()]
 
 
-# the latent caches of a fine-tuning corpus (MTGHQ is built beforehand, by data/hq_cache.py)
+# the latent caches of a fine-tuning corpus (the base set is built beforehand, by data/mini_cache.py)
 def prepare_corpus(a, corpus):
     if (a.cache_root / corpus / "val_dataset.pt").exists():
         return
@@ -148,7 +148,7 @@ def main():
         if phase != "base":
             prepare_corpus(a, phase)
         elif not a.plan and not (a.cache_root / BASE_SET / "train_dataset.pt").exists():
-            raise SystemExit(f"no {BASE_SET} cache under {a.cache_root}: build it first (data/hq_cache.py)")
+            raise SystemExit(f"no {BASE_SET} cache under {a.cache_root}: build it first (data/mini_cache.py)")
         failed += [f"{phase}/{n}" for n in names if not run_decoder(a, n, decoders[n], phase)]
     print("all done" if not failed else f"not finished: {', '.join(failed)}", flush=True)
     return 1 if failed else 0

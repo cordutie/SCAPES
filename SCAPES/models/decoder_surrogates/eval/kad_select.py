@@ -8,14 +8,16 @@ from ..window import compensation
 from .evaluate import clap_by_file, kad_of, stream_renders
 
 MAX_ATOMS_PER_STREAM = 256            # consecutive atoms of each stream (about 48 s)
+MAX_STREAMS = 128                     # streams, spread over the cache (KAD takes at most 1000 windows)
 
 
 class KadSelector:
     def __init__(self, cache, spec, device):
         from SCAPES.auxiliar.clap_wrapper import CLAPWrapper
         counts = torch.bincount(cache.stream.cpu(), minlength=len(cache.streams)).tolist()
-        self.items = np.asarray([cache.first[s] + j for s, n in enumerate(counts)
-                                 for j in range(min(n, MAX_ATOMS_PER_STREAM))], dtype=np.int64)
+        chosen = np.unique(np.linspace(0, len(counts) - 1, min(len(counts), MAX_STREAMS)).astype(int))
+        self.items = np.asarray([cache.first[s] + j for s in chosen
+                                 for j in range(min(counts[s], MAX_ATOMS_PER_STREAM))], dtype=np.int64)
         self.cache, self.spec, self.device = cache, spec, device
         self.clap = CLAPWrapper(version="2023", use_cuda=device.type == "cuda")
         real = torch.stack([cache.audio[int(cache.starts[i]):int(cache.starts[i]) + spec.atom_samples].float().cpu()

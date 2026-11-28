@@ -57,7 +57,7 @@ def clean_batch(cache, items, device):
     items = items.to(cache.device)
     C = cache.spec.atom_samples
     stream = cache.stream[items]
-    ends = torch.tensor([s["offset"] + s["length"] for s in cache.streams], device=cache.device)[stream]
+    ends = cache.ends[stream]
     idx = cache.starts[items][:, None] + torch.arange(C + TAIL, device=cache.device)[None]
     y = cache.audio[idx.clamp(max=len(cache.audio) - 1)].float() * (idx < ends[:, None])
     z = cache.latent[items].float().to(device)

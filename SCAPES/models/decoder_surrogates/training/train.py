@@ -261,7 +261,7 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
             nets = make_discriminators(device, None if tr["new_discriminators"] else ck["discriminators"])
     else:
         # per latent channel over the training items
-        z = train_cache.latent[train_items].float()
+        z = train_cache.latent[train_items[::max(1, len(train_items) // 100000)]].float()     # a spread of them
         model.set_normalisation(z.mean((0, 2)), z.std((0, 2)).clamp(min=1e-6))
     if gan and nets is None:
         nets = make_discriminators(device)
