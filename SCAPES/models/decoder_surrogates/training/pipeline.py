@@ -37,7 +37,7 @@ def file_name(name):
 
 
 def stage_command(a, name, phase, stage, out, finished_stages):
-    sets = {"data.cache_root": str(a.cache_root), "data.dataset": BASE_SET if phase == "base" else phase, **stage["set"]}
+    sets = {"data.cache_root": str(a.cache_root), "data.dataset": a.base_set if phase == "base" else phase, **stage["set"]}
     if a.check:
         sets.update(CHECK)
         sets.update(CHECK_EXTRA[stage["trainer"]])
@@ -59,11 +59,22 @@ def stage_command(a, name, phase, stage, out, finished_stages):
     return cmd + ["--set"] + [f"{k}={json.dumps(v)}" for k, v in sets.items()]
 
 
+# the new latents per atom of the decoders of the registry (they share the corpus caches)
+def decoders_new_latents(a):
+    values = {s.get("set", {}).get("model.new_latents", 2) for d in json.loads(a.registry.read_text()).values()
+              for key in ("base", "finetune") for s in d[key]}
+    if len(values) != 1:
+        raise SystemExit(f"the decoders of {a.registry} use different atom lengths: {sorted(values)}")
+    return values.pop()
+
+
 # the latent caches of a fine-tuning corpus (the base set is built beforehand, by data/mini_cache.py)
 def prepare_corpus(a, corpus):
     if (a.cache_root / corpus / "val_dataset.pt").exists():
         return
-    cmd = [sys.executable, "-m", f"{MODULE}.data.cache", "--data-dir", str(a.data_root / corpus), "--dataset", corpus,
+    new = decoders_new_latents(a)
+    cmd = [sys.executable, "-m", f"{MODULE}.data.cache", "--new-latents", str(new), "--data-dir",
+           str(a.data_root / corpus), "--dataset", corpus,
            "--split-by", "time", "--splits", "train", "val", "test", "--cache-root", str(a.cache_root)]
     print(" ".join(cmd), flush=True)
     if not a.plan:
@@ -116,7 +127,7 @@ def run_decoder(a, name, spec, phase):
                 print(f"{phase}/{name}/{stage['stage']}: FAILED (exit {code}), see {out / 'train.log'}", flush=True)
                 return False
         reason = json.loads(done.read_text())["reason"]
-        if reason not in (("max_steps",) if a.check else FINISHED) or not (out / "best.pt").exists():
+        if reason not in (("max_steps",) if a.check else FINISHED + tuple(stage.get("also_finished", ()))) or not (out / "best.pt").exists():
             print(f"{phase}/{name}/{stage['stage']}: ended with '{reason}', not kept; look at {out}", flush=True)
             return False
         (out / "last.pt").unlink(missing_ok=True)
@@ -140,19 +151,21 @@ def main():
     p.add_argument("--weights", type=Path, default=PACKAGE / "weights")
     p.add_argument("--phase", nargs="+", choices=PHASES, default=list(PHASES))
     p.add_argument("--only", nargs="+")
+    p.add_argument("--registry", type=Path, default=PACKAGE / "configs" / "decoders.json")
+    p.add_argument("--base-set", default=BASE_SET)
     p.add_argument("--plan", action="store_true")
     p.add_argument("--check", action="store_true")
     a = p.parse_args()
     for key in ("runs", "cache_root", "store", "data_root", "weights"):
         setattr(a, key, getattr(a, key).resolve())
-    decoders = json.loads((PACKAGE / "configs" / "decoders.json").read_text())
+    decoders = json.loads(a.registry.read_text())
     names = a.only or list(decoders)
     failed = []
     for phase in a.phase:
         if phase != "base":
             prepare_corpus(a, phase)
-        elif not a.plan and not (a.cache_root / BASE_SET / "train_dataset.pt").exists():
-            raise SystemExit(f"no {BASE_SET} cache under {a.cache_root}: build it first (data/mini_cache.py)")
+        elif not a.plan and not (a.cache_root / a.base_set / "train_dataset.pt").exists():
+            raise SystemExit(f"no {a.base_set} cache under {a.cache_root}: build it first (data/mini_cache.py)")
         failed += [f"{phase}/{n}" for n in names if not run_decoder(a, n, decoders[n], phase)]
     print("all done" if not failed else f"not finished: {', '.join(failed)}", flush=True)
     return 1 if failed else 0

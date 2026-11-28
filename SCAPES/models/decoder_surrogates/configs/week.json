@@ -1,0 +1,51 @@
+{
+ "convnext": {
+  "what": "this week: one ConvNeXt per corpus for 2 Hz and 5 Hz, trained on 2 Hz atoms (11 latents); patience with time caps",
+  "base": [
+   {
+    "stage": "spectral",
+    "trainer": "train",
+    "config": "base_spec.json",
+    "also_finished": [
+     "max_minutes"
+    ],
+    "set": {
+     "model.new_latents": 5,
+     "data.cache_device": "cpu",
+     "train.max_minutes": 120
+    }
+   },
+   {
+    "stage": "gan",
+    "trainer": "train",
+    "config": "gan.json",
+    "init": "spectral",
+    "also_finished": [
+     "max_minutes"
+    ],
+    "set": {
+     "model.new_latents": 5,
+     "data.cache_device": "cpu",
+     "train.new_discriminators": true,
+     "train.max_minutes": 240
+    }
+   }
+  ],
+  "finetune": [
+   {
+    "stage": "gan",
+    "trainer": "train",
+    "config": "gan.json",
+    "init": "base",
+    "also_finished": [
+     "max_minutes"
+    ],
+    "set": {
+     "model.new_latents": 5,
+     "train.eval_every": 1000,
+     "train.max_minutes": 60
+    }
+   }
+  ]
+ }
+}

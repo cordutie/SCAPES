@@ -98,8 +98,10 @@ class M2LSurrogate(nn.Module):
         self.std.copy_(torch.as_tensor(std, dtype=self.std.dtype))
 
     # z [B, 64, A] raw latents -> audible samples [B, M]; with return_spec also the audible frames of S
+    # The atom may be longer or shorter than the one of the model's spec (another conditioning rate): every latent after
+    # the 4 overlapped ones is audible.
     def forward(self, z, return_spec=False, noise=None):
-        M = self.spec.audible_samples
+        M = (z.shape[-1] - self.spec.overlapped_latents) * LATENT_SAMPLES
         x = (z - self.mean[None, :, None]) / self.std[None, :, None]
         if not self.cfg.context:
             x = x[..., 4:]                                                  # only the new latents (all audible)

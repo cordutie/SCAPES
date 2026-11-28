@@ -105,6 +105,7 @@ def main():
     p.add_argument("--clips", required=True, type=Path)
     p.add_argument("--cache-root", required=True, type=Path)
     p.add_argument("--val-clips", type=int, default=600)
+    p.add_argument("--new-latents", type=int, default=AtomSpec().new_latents)
     a = p.parse_args()
     clips = a.clips.resolve()
     rows = list(csv.DictReader(open(clips / "manifest.csv")))
@@ -123,8 +124,9 @@ def main():
         raise SystemExit("not enough room: nothing written")
     torch.set_num_threads(2)
     encode_fn = codec_encode_fn("cuda" if torch.cuda.is_available() else "cpu")
-    build(val, "val", root / "val_dataset.pt", encode_fn)
-    build(train, "train", root / "train_dataset.pt", encode_fn)
+    spec = AtomSpec(new_latents=a.new_latents)
+    build(val, "val", root / "val_dataset.pt", encode_fn, spec)
+    build(train, "train", root / "train_dataset.pt", encode_fn, spec)
 
 
 if __name__ == "__main__":

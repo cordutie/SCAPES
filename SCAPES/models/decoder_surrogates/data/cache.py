@@ -233,6 +233,7 @@ def main():
     p.add_argument("--cache-root", required=True)
     p.add_argument("--limit-files", type=int, default=None)
     p.add_argument("--exclude-names-in", nargs="+", default=[])
+    p.add_argument("--new-latents", type=int, default=AtomSpec().new_latents)
     args = p.parse_args()
     exclude = basenames_in(args.exclude_names_in)
     if exclude:
@@ -245,7 +246,8 @@ def main():
             continue
         print(f"building {out}", flush=True)
         build_cache(args.data_dir, args.dataset, split, args.mode, args.cache_root, args.split_by,
-                    encode_fn=encode_fn, limit_files=args.limit_files, exclude=exclude)
+                    encode_fn=encode_fn, spec=AtomSpec(new_latents=args.new_latents), limit_files=args.limit_files,
+                    exclude=exclude)
         report_cache(out)
     record_splits(args.cache_root, args.data_dir, args.dataset, args.split_by, exclude, args.splits)
     if torch.cuda.is_available():
