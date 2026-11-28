@@ -26,7 +26,7 @@ REPOSITORY = PACKAGE.parents[2]
 MODULE = "SCAPES.models.decoder_surrogates"
 BASE_SET = "mtgjamhq-mini"
 PHASES = ("base", "microtex", "glitchi")
-FINISHED = ("patience",)
+FINISHED = ("patience", "abort")      # abort: only the adversarial stage; its best.pt is complete
 CHECK = {"train.max_steps": 6, "train.eval_every": 3, "train.batch": 2, "data.val_items": 8}
 CHECK_EXTRA = {"train": {"train.log_every": 2}, "distill": {"train.freeze_steps": 2},
                "consistency": {"train.schedule_steps": 4}}
@@ -123,7 +123,11 @@ def run_decoder(a, name, spec, phase):
         finished[stage["stage"]] = out
         print(f"{phase}/{name}/{stage['stage']}: ok ({reason})", flush=True)
     if not a.plan:
-        keep(a, name, phase, stages[-1], finished[stages[-1]["stage"]])
+        try:
+            keep(a, name, phase, stages[-1], finished[stages[-1]["stage"]])
+        except Exception as exc:                          # the store being away stops one decoder, not the others
+            print(f"{phase}/{name}: NOT stored ({type(exc).__name__}: {exc})", flush=True)
+            return False
     return True
 
 

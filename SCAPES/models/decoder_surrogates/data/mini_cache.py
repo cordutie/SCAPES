@@ -9,6 +9,7 @@ takes --val-clips clips evenly spread over the val split. An interrupted build g
 import argparse
 import csv
 import json
+import os
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -72,6 +73,8 @@ def build(files, split, out, encode_fn, spec=AtomSpec(), batch=96):
                 for f in (audio, latent):
                     f.flush()
                 log.write(json.dumps(record) + "\n")
+            for f in (audio, latent):                   # the data is on disk before the log says so
+                os.fsync(f.fileno())
             log.flush()
             if (g // GROUP) % 250 == 0:
                 print(f"  {split}: {len(records)} / {len(files)} clips", flush=True)

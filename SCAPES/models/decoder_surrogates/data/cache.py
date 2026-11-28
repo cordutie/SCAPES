@@ -1,9 +1,10 @@
 """Latent cache: audio files -> 44.1 kHz streams -> one music2latent latent per channel-atom, one file per split."""
 import argparse
 import json
-import math
+import warnings
 from pathlib import Path
 
+import numpy as np
 import soundfile as sf
 import torch
 import torchaudio
@@ -144,8 +145,12 @@ class AtomCache:
         for key in ("audio", "latent"):
             if isinstance(d[key], dict):
                 shape = d[key]["shape"]
-                d[key] = torch.from_file(str(Path(path).parent / d[key]["file"]), shared=False,
-                                         size=math.prod(shape), dtype=torch.float16).reshape(shape)
+                # read-only shared mapping: a private writable one this large is refused (it counts against the
+                # memory the system promises); a stray write crashes instead of changing the file
+                with warnings.catch_warnings():
+                    warnings.filterwarnings("ignore", message=".*not writable.*")
+                    d[key] = torch.from_numpy(np.memmap(Path(path).parent / d[key]["file"], dtype=np.float16,
+                                                        mode="r", shape=tuple(shape)))
         self.audio = d["audio"].to(self.device)
         self.latent = d["latent"].to(self.device)
         self.stream = d["stream"].to(self.device)
