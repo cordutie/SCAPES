@@ -1,8 +1,45 @@
 {
- "model": {"family": "m2lsmall", "dim": 16, "depth": 8, "n_fft": 2048, "hop": 512, "context": true, "new_latents": 2,
-           "noise": true},
- "data": {"cache_root": null, "dataset": "MTGHQ", "cache_device": "cpu", "val_items": 512},
- "train": {"stage": "consistency", "batch": 16, "lr": 1e-4, "min_lr": 1e-6, "betas": [0.9, 0.999], "delta0": 0.1,
-           "e_k": 3.0, "progress_start": 0.0, "p_mean": -1.1, "p_std": 2.0, "huber": 0.00054, "ema": 0.9999,
-           "clip": 1e12, "max_steps": 10000000, "max_minutes": 480, "eval_every": 2000, "seed": 0}
+ "model": {
+  "family": "m2lsmall",
+  "dim": 16,
+  "depth": 8,
+  "n_fft": 2048,
+  "hop": 512,
+  "context": true,
+  "new_latents": 2,
+  "noise": true
+ },
+ "data": {
+  "cache_root": null,
+  "dataset": "MTGHQ",
+  "cache_device": "cpu",
+  "val_items": 512
+ },
+ "train": {
+  "stage": "consistency",
+  "batch": 16,
+  "lr": 0.0001,
+  "min_lr": 1e-06,
+  "betas": [
+   0.9,
+   0.999
+  ],
+  "delta0": 0.1,
+  "e_k": 3.0,
+  "progress_start": 0.0,
+  "p_mean": -1.1,
+  "p_std": 2.0,
+  "huber": 0.00054,
+  "ema": 0.9999,
+  "clip": 1000000000000.0,
+  "max_steps": 1000000000,
+  "max_minutes": 1000000000,
+  "eval_every": 5000,
+  "seed": 0,
+  "patience": 10,
+  "lr_patience": 4,
+  "lr_factor": 0.5,
+  "min_delta": 0.003,
+  "schedule_steps": 400000
+ }
 }

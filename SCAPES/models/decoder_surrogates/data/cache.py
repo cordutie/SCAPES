@@ -134,8 +134,9 @@ def build_cache(data_dir, dataset, split, mode, cache_root, split_by, encode_fn=
 # one cache file: audio and latents on device; items are the channel-atoms, ordered by stream, then start
 class AtomCache:
     def __init__(self, path, device="cpu"):
-        d = torch.load(path, map_location="cpu", weights_only=True)
         self.device = torch.device(device)
+        # a cache that stays on the host is memory mapped: only what is read takes memory
+        d = torch.load(path, map_location="cpu", weights_only=True, mmap=self.device.type == "cpu")
         self.spec = AtomSpec(**d["spec"])
         self.streams = d["streams"]
         self.audio = d["audio"].to(self.device)

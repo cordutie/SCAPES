@@ -269,6 +269,11 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
         opt_d = torch.optim.AdamW([p for n in nets for p in n.parameters()], lr=tr["lr"],
                                   betas=tuple(tr["betas"]))
     loss_fn = SpectralLoss().to(device)
+    # train.select "kad": the best checkpoint and the patience follow KAD on the validation renders, not the loss
+    selector = None
+    if tr.get("select", "val_loss") == "kad":
+        from ..eval.kad_select import KadSelector
+        selector = KadSelector(val_cache, model.spec, device)
 
     t0 = time.time()
     done_reason, last_val_step = None, -1
@@ -284,9 +289,13 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
                                                  "val_logmel": v["val_logmel"], "n_active": v["n_active"]})
         for name, d in sorted(v["per_file"].items()):
             append_row(out / "val_files.csv", VAL_FILE_FIELDS, {"step": step_now, "file": name, "val_mrstft": d})
-        # best.pt holds the lowest validation loss so far; in stage gan only after step 0
-        if v["val_loss"] < state["best"] and (not gan or step_now > 0):
-            payload = {"config": config, "model": model.state_dict(), "step": step_now, "val_loss": v["val_loss"]}
+        v["select"] = v["val_loss"] if selector is None else selector(model)
+        if selector is not None:
+            append_row(out / "select.csv", ["step", "kad"], {"step": step_now, "kad": v["select"]})
+        # best.pt holds the lowest selection value so far; in stage gan only after step 0
+        if v["select"] < state["best"] and (not gan or step_now > 0):
+            payload = {"config": config, "model": model.state_dict(), "step": step_now, "val_loss": v["val_loss"],
+                       "select": v["select"]}
             if gan:
                 payload["discriminators"] = disc_state(nets)
             save_torch(out / "best.pt", payload)
@@ -313,7 +322,7 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
         v = run_validation(step)
         state["mrstft0"] = v["val_mrstft"]
         if not gan:
-            state["best"], state["best_step"] = v["val_loss"], 0
+            state["best"], state["best_step"] = v["select"], 0
         save_last(step, v["val_loss"])
 
     # the training loop
@@ -364,13 +373,13 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
         if step % tr["eval_every"] == 0 or step == tr["max_steps"]:
             v = run_validation(step)
             # plateau: an improvement is a loss below the best by more than min_delta (relative)
-            if v["val_loss"] < state["best"] * (1 - tr["min_delta"]):
+            if v["select"] < state["best"] * (1 - tr["min_delta"]):
                 state["wait"], state["lr_wait"] = 0, 0
             else:
                 state["wait"] += 1
                 state["lr_wait"] += 1
-            if v["val_loss"] < state["best"]:
-                state["best"], state["best_step"] = v["val_loss"], step
+            if v["select"] < state["best"]:
+                state["best"], state["best_step"] = v["select"], step
             if tr["schedule"] == "plateau" and state["lr_wait"] >= tr["lr_patience"]:
                 state["lr"] = max(state["lr"] * tr["lr_factor"], tr["min_lr"])
                 state["lr_wait"] = 0
@@ -378,7 +387,8 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
             if gan and abort_rule(state, v):
                 done_reason = "abort"
                 break
-            if tr["schedule"] == "plateau" and state["wait"] >= tr["patience"] and not gan:
+            if (tr["schedule"] == "plateau" or selector is not None) and state["wait"] >= tr["patience"] \
+                    and (not gan or selector is not None):
                 done_reason = "patience"
                 break
 

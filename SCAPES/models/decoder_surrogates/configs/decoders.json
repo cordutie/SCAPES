@@ -1,0 +1,51 @@
+{
+ "convnext": {
+  "what": "1-D ConvNeXt, inverse STFT head; spectral then adversarial training on real audio",
+  "base": [
+   {"stage": "spectral", "trainer": "train", "config": "base_spec.json", "set": {"data.cache_device": "cpu"}},
+   {"stage": "gan", "trainer": "train", "config": "gan.json", "init": "spectral",
+    "set": {"data.cache_device": "cpu", "train.new_discriminators": true}}
+  ],
+  "finetune": [{"stage": "gan", "trainer": "train", "config": "gan.json", "init": "base", "set": {"train.eval_every": 1000}}]
+ },
+ "unet": {
+  "what": "small 2-D UNet like music2latent's, one step from noise; copies the original decoder",
+  "base": [{"stage": "copy", "trainer": "distill", "config": "distill.json",
+            "set": {"model.family": "m2lunet", "model.dim": 16, "train.batch": 16, "data.pairs": 600000, "data.cache_device": "cpu"}}],
+  "finetune": [{"stage": "copy", "trainer": "distill", "config": "distill.json", "init": "base",
+                "set": {"model.family": "m2lunet", "model.dim": 16, "train.batch": 16, "train.lr": 2e-4, "train.eval_every": 1000}}]
+ },
+ "convnext_unetfix": {
+  "what": "hybrid A: the ConvNeXt, then a tiny UNet corrects it, reading the noise; copies the original decoder",
+  "base": [{"stage": "copy", "trainer": "distill", "config": "hybrid.json", "init": "base:convnext",
+            "set": {"model.family": "conv_unet", "data.pairs": 600000, "data.cache_device": "cpu"}}],
+  "finetune": [{"stage": "copy", "trainer": "distill", "config": "hybrid.json", "init": "base",
+                "set": {"model.family": "conv_unet", "train.lr": 2e-4, "train.eval_every": 1000, "train.freeze_steps": 0, "train.backbone_lr_scale": 1.0}}]
+ },
+ "convnext_flatfix": {
+  "what": "hybrid B: the ConvNeXt, then flat 2-D convolutions correct it, reading the noise; copies the original decoder",
+  "base": [{"stage": "copy", "trainer": "distill", "config": "hybrid.json", "init": "base:convnext",
+            "set": {"model.family": "conv_flat", "data.pairs": 600000, "data.cache_device": "cpu"}}],
+  "finetune": [{"stage": "copy", "trainer": "distill", "config": "hybrid.json", "init": "base",
+                "set": {"model.family": "conv_flat", "train.lr": 2e-4, "train.eval_every": 1000, "train.freeze_steps": 0, "train.backbone_lr_scale": 1.0}}]
+ },
+ "convnext_2dhead": {
+  "what": "hybrid C: the ConvNeXt body with a 2-D head that reads the noise; copies the original decoder",
+  "base": [{"stage": "copy", "trainer": "distill", "config": "hybrid.json", "init": "base:convnext",
+            "set": {"model.family": "conv_head2d", "data.pairs": 600000, "data.cache_device": "cpu"}}],
+  "finetune": [{"stage": "copy", "trainer": "distill", "config": "hybrid.json", "init": "base",
+                "set": {"model.family": "conv_head2d", "train.lr": 2e-4, "train.eval_every": 1000, "train.freeze_steps": 0, "train.backbone_lr_scale": 1.0}}]
+ },
+ "consistency_full": {
+  "what": "music2latent's decoder at a quarter of the width; consistency training on real audio",
+  "base": [{"stage": "consistency", "trainer": "consistency", "config": "consistency.json", "set": {"model.family": "m2lsmall"}}],
+  "finetune": [{"stage": "consistency", "trainer": "consistency", "config": "consistency.json", "init": "base",
+                "set": {"model.family": "m2lsmall", "train.lr": 3e-5, "train.progress_start": 0.8, "train.schedule_steps": 20000, "train.eval_every": 1000}}]
+ },
+ "consistency_coarse": {
+  "what": "consistency hybrid: consistency layers at 256 frequency bins and below, light layers at full resolution",
+  "base": [{"stage": "consistency", "trainer": "consistency", "config": "consistency.json", "set": {"model.family": "m2lthin"}}],
+  "finetune": [{"stage": "consistency", "trainer": "consistency", "config": "consistency.json", "init": "base",
+                "set": {"model.family": "m2lthin", "train.lr": 3e-5, "train.progress_start": 0.8, "train.schedule_steps": 20000, "train.eval_every": 1000}}]
+ }
+}

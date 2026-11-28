@@ -5,9 +5,12 @@ atom is the data. No teacher takes part in the training.
     python -m SCAPES.models.decoder_surrogates.training.consistency --config configs/consistency.json --out DIR
         [--init CKPT] [--set a.b=v ...]
 
+Stop: train.schedule_steps steps take the step between the levels to its final size; from then on patience applies
+(training/stopping.py) and best.pt is the lowest validation loss after that point. --resume goes on from last.pt.
+
 Loss: pseudo-Huber distance between the outputs at two neighbouring noise levels (the lower one without gradient), the
 same noise at both, weighted by 1 / (their difference). The upper level is lognormal; the step between the two shrinks
-exponentially over the run (train.progress_start sets where a continued run begins). RAdam, cosine learning rate, an
+exponentially over the schedule (train.progress_start sets where a continued run begins). RAdam, an
 average of the weights (EMA) that is what gets saved and validated. Validation: one step from fixed noise; distances to
 the real audio (val_loss is the multi-resolution STFT one) and to the stock decoder's output for the same noise.
 Writes val.csv, history.csv, best.pt, last.pt and done.json; a file called STOP in DIR ends the run."""
@@ -28,6 +31,7 @@ from ..heads.compressed_head import wave_to_representation
 from ..losses.spectral import SpectralLoss
 from ..m2l_surrogate import build_model
 from .distill import VAL_SEED, compressed, inputs_of, teacher_audio
+from .stopping import Patience
 from .teacher_online import OnlineTeacher
 from .train import append_row, save_torch
 
@@ -92,13 +96,14 @@ def validate(model, spectral, fixed, batch=16):
     return {k: v / len(z) for k, v in sums.items()}
 
 
-def train(config, out_dir, init=None):
+def train(config, out_dir, init=None, resume=False):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    if (out / "val.csv").exists():
+    if (out / "val.csv").exists() and not resume:
         raise FileExistsError(f"{out} already holds a run")
     tr, da = config["train"], config["data"]
     (out / "config.json").write_text(json.dumps(config, indent=1))
+    ck = torch.load(out / "last.pt", map_location="cpu", weights_only=True) if resume else None
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(tr["seed"])
     gen = torch.Generator().manual_seed(tr["seed"])
@@ -107,12 +112,16 @@ def train(config, out_dir, init=None):
     val_cache = AtomCache(root / "val_dataset.pt", device)
 
     model = build_model(config["model"]).to(device)
-    if init is not None:
+    if ck is not None:
+        model.load_state_dict(ck["raw"])
+    elif init is not None:
         model.load_state_dict(torch.load(init, map_location="cpu", weights_only=True)["model"])
     else:
         z = train_cache.latent[::max(1, len(train_cache) // 100000)].float()
         model.set_normalisation(z.mean((0, 2)), z.std((0, 2)).clamp(min=1e-6))
     average = copy.deepcopy(model).eval().requires_grad_(False)
+    if ck is not None:
+        average.load_state_dict(ck["model"])
     opt = torch.optim.RAdam(model.parameters(), lr=tr["lr"], betas=tuple(tr["betas"]))
     scaler = torch.amp.GradScaler(enabled=device.type == "cuda")
     spectral = SpectralLoss().to(device)
@@ -128,27 +137,33 @@ def train(config, out_dir, init=None):
     def normalised(z):                                              # the network sees standardised latents
         return (z - model.mean[None, :, None]) / model.std[None, :, None]
 
-    t0, step, best, reason, bad = time.time(), 0, math.inf, None, 0
+    stop = Patience(tr, None if ck is None else ck["patience"])
+    t0, step, reason, bad = time.time(), 0 if ck is None else ck["step"], None, 0
+    if ck is not None:
+        opt.load_state_dict(ck["optimizer"])
+        scaler.load_state_dict(ck["scaler"])
+        gen.manual_seed(tr["seed"] + step)
     max_s = 60 * tr["max_minutes"]
 
+    def progress_at(step_now):
+        return min(1.0, tr["progress_start"] + (1 - tr["progress_start"]) * step_now / tr["schedule_steps"])
+
     def check(step_now):
-        nonlocal best
         v = validate(average, spectral, fixed)
         append_row(out / "val.csv", VAL_FIELDS, {"step": step_now, "wall_s": round(time.time() - t0, 1), **v})
         payload = {"config": config, "model": average.state_dict(), "step": step_now, "val_loss": v["val_loss"]}
-        save_torch(out / "last.pt", payload)
-        if v["val_loss"] < best:
-            best = v["val_loss"]
+        counting = progress_at(step_now) >= 1.0               # best and patience only with the final step size
+        if counting and stop.update(v["val_loss"]):
             save_torch(out / "best.pt", payload)
+        save_torch(out / "last.pt", {**payload, "raw": model.state_dict(), "optimizer": opt.state_dict(),
+                                     "scaler": scaler.state_dict(), "patience": stop.state})
 
-    check(0)
+    if ck is None:
+        check(0)
     while reason is None:
-        part = min((time.time() - t0) / max_s, 1.0)
-        progress = tr["progress_start"] + (1 - tr["progress_start"]) * part
-        delta = tr["delta0"] ** (progress * (tr["e_k"] - 1) + 1)
-        lr = tr["min_lr"] + 0.5 * (tr["lr"] - tr["min_lr"]) * (1 + math.cos(math.pi * part))
+        delta = tr["delta0"] ** (progress_at(step) * (tr["e_k"] - 1) + 1)
         for g in opt.param_groups:
-            g["lr"] = lr * min(1.0, (step + 1) / 500)
+            g["lr"] = stop.lr() * min(1.0, (step + 1) / 500)
         pick = torch.randint(len(train_cache), (tr["batch"],), generator=gen)
         z, x = clean_batch(train_cache, pick, device)
         loss = consistency_loss(model.net, normalised(z), x, delta, tr, gen)
@@ -182,6 +197,9 @@ def train(config, out_dir, init=None):
             reason = "stopped"
         if step % tr["eval_every"] == 0 or reason:
             check(step)
+            if reason is None and stop.out_of_patience():
+                reason = "patience"
+    best = stop.state["best"] if math.isfinite(stop.state["best"]) else None
     done = {"reason": reason, "step": step, "best_val": best, "minutes": (time.time() - t0) / 60,
             "peak_gb": torch.cuda.max_memory_allocated() / 2 ** 30 if device.type == "cuda" else 0.0}
     (out / "done.json").write_text(json.dumps(done, indent=1))
@@ -193,6 +211,7 @@ def main():
     p.add_argument("--config", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--init")
+    p.add_argument("--resume", action="store_true")
     p.add_argument("--set", nargs="*", default=[])
     args = p.parse_args()
     config = json.loads(Path(args.config).read_text())
@@ -203,7 +222,7 @@ def main():
             config[part][name] = json.loads(value)
         except ValueError:
             config[part][name] = value
-    print(train(config, args.out, init=args.init), flush=True)
+    print(train(config, args.out, init=args.init, resume=args.resume), flush=True)
 
 
 if __name__ == "__main__":

@@ -5,8 +5,9 @@ a noise is rebuilt from its seed.
     python -m SCAPES.models.decoder_surrogates.training.distill --config configs/distill.json --out DIR [--set a.b=v ...]
 
 Loss: the spectral loss plus complex_weight times the L1 distance of the compressed complex STFTs (this one sees phase).
-Cosine learning rate over max_minutes. Writes val.csv, history.csv, best.pt, last.pt and done.json like the trainer;
-a file called STOP in DIR ends the run."""
+The run ends by patience on the validation loss (training/stopping.py), counted after the freeze of a hybrid; best.pt is
+the lowest validation loss. Writes val.csv, history.csv, best.pt, last.pt and done.json like the trainer; --resume goes
+on from last.pt; a file called STOP in DIR ends the run."""
 import argparse
 import json
 import math
@@ -21,6 +22,7 @@ from ..eval.metrics import mr_stft_distance
 from ..heads.istft_head import stft_same
 from ..losses.spectral import SpectralLoss
 from ..m2l_surrogate import build_model
+from .stopping import Patience
 from .teacher_online import OnlineTeacher, noise_for
 from .train import append_row, save_torch
 
@@ -86,7 +88,7 @@ def train_pairs(root, cache, da, device):
     if not path.exists():
         audio = teacher_audio(cache, OnlineTeacher(device), items, list(range(len(items))))
         save_torch(path, {"audio": audio, "items": len(cache), "pairs": len(items)})
-    d = torch.load(path, map_location="cpu", weights_only=True)
+    d = torch.load(path, map_location="cpu", weights_only=True, mmap=cache.device.type == "cpu")
     if d["items"] != len(cache) or len(d["audio"]) != len(items):
         raise ValueError(f"{path} was made for another cache")
     return items, d["audio"].to(cache.device)
@@ -109,13 +111,14 @@ def validate(model, spectral, fixed, weight, batch=32):
     return {k: v / len(z) for k, v in sums.items()}
 
 
-def distill(config, out_dir, init=None):
+def distill(config, out_dir, init=None, resume=False):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    if (out / "val.csv").exists():
+    if (out / "val.csv").exists() and not resume:
         raise FileExistsError(f"{out} already holds a run")
     tr, da = config["train"], config["data"]
     (out / "config.json").write_text(json.dumps(config, indent=1))
+    ck = torch.load(out / "last.pt", map_location="cpu", weights_only=True) if resume else None
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(tr["seed"])
     gen = torch.Generator().manual_seed(tr["seed"])
@@ -127,7 +130,9 @@ def distill(config, out_dir, init=None):
     pair_items, targets = train_pairs(root, train_cache, da, device)
 
     model = build_model(config["model"]).to(device)
-    if init is not None:
+    if ck is not None:
+        model.load_state_dict(ck["model"])
+    elif init is not None:
         load_initial(model, torch.load(init, map_location="cpu", weights_only=True)["model"])
     else:
         z = train_cache.latent[::max(1, len(train_cache) // 100000)].float()
@@ -139,7 +144,7 @@ def distill(config, out_dir, init=None):
     if new:
         groups.append({"params": new, "scale": 1.0})
     opt = torch.optim.AdamW(groups, lr=tr["lr"], betas=tuple(tr["betas"]))
-    freeze_s = 60 * tr.get("freeze_minutes", 0) if new else 0
+    freeze = tr.get("freeze_steps", 0) if new else 0
     spectral = SpectralLoss().to(device)
     # fixed validation pairs
     val_seeds = [VAL_SEED + int(i) for i in val_items]
@@ -148,29 +153,31 @@ def distill(config, out_dir, init=None):
     fixed = (torch.cat([p[0] for p in parts]), torch.cat([p[1].cpu() for p in parts]), y_val)
     torch.cuda.empty_cache()
 
-    t0, step, best, reason = time.time(), 0, math.inf, None
+    stop = Patience(tr, None if ck is None else ck["patience"])
+    t0, step, reason = time.time(), 0 if ck is None else ck["step"], None
+    if ck is not None:
+        opt.load_state_dict(ck["optimizer"])
+        gen.manual_seed(tr["seed"] + step)
     max_s = 60 * tr["max_minutes"]
 
     def check(step_now):
-        nonlocal best
         v = validate(model, spectral, fixed, tr["complex_weight"])
         append_row(out / "val.csv", VAL_FIELDS, {"step": step_now, "wall_s": round(time.time() - t0, 1), **v})
         payload = {"config": config, "model": model.state_dict(), "step": step_now, "val_loss": v["val_loss"]}
-        save_torch(out / "last.pt", payload)
-        if v["val_loss"] < best:
-            best = v["val_loss"]
+        better = stop.update(v["val_loss"], counting=step_now > freeze)
+        if better:
             save_torch(out / "best.pt", payload)
+        save_torch(out / "last.pt", {**payload, "optimizer": opt.state_dict(), "patience": stop.state})
 
-    check(0)
+    if ck is None:
+        check(0)
     while reason is None:
-        done_part = min((time.time() - t0) / max_s, 1.0)
-        lr = tr["min_lr"] + 0.5 * (tr["lr"] - tr["min_lr"]) * (1 + math.cos(math.pi * done_part))
+        lr = stop.lr()
         warm = min(1.0, (step + 1) / 200)
         for g in opt.param_groups:
             g["lr"] = lr * warm * g["scale"]
-        frozen = time.time() - t0 < freeze_s
         for p in old:
-            p.requires_grad_(not frozen)                    # AdamW skips parameters without a gradient
+            p.requires_grad_(step >= freeze)                    # AdamW skips parameters without a gradient
         pick = torch.randint(len(targets), (tr["batch"],), generator=gen)       # a pair is its own seed
         z, noise = inputs_of(train_cache, pair_items[pick], pick.tolist(), device)
         y = targets[pick.to(targets.device)].to(device).float()
@@ -197,7 +204,9 @@ def distill(config, out_dir, init=None):
             reason = "stopped"
         if step % tr["eval_every"] == 0 or reason:
             check(step)
-    done = {"reason": reason, "step": step, "best_val": best, "minutes": (time.time() - t0) / 60,
+            if reason is None and stop.out_of_patience():
+                reason = "patience"
+    done = {"reason": reason, "step": step, "best_val": stop.state["best"], "minutes": (time.time() - t0) / 60,
             "peak_gb": torch.cuda.max_memory_allocated() / 2 ** 30 if device.type == "cuda" else 0.0}
     (out / "done.json").write_text(json.dumps(done, indent=1))
     return done
@@ -208,6 +217,7 @@ def main():
     p.add_argument("--config", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--init")
+    p.add_argument("--resume", action="store_true")
     p.add_argument("--set", nargs="*", default=[])
     args = p.parse_args()
     config = json.loads(Path(args.config).read_text())
@@ -218,7 +228,7 @@ def main():
             config[part][name] = json.loads(value)
         except ValueError:
             config[part][name] = value
-    print(distill(config, args.out, init=args.init), flush=True)
+    print(distill(config, args.out, init=args.init, resume=args.resume), flush=True)
 
 
 if __name__ == "__main__":

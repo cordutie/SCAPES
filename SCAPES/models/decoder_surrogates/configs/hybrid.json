@@ -1,8 +1,40 @@
 {
- "model": {"family": "conv_unet", "dim": 384, "depth": 8, "n_fft": 2048, "hop": 512, "context": true, "new_latents": 2,
-           "noise": true},
- "data": {"cache_root": null, "dataset": "microtex", "val_items": 512, "seeds": 6},
- "train": {"stage": "distill", "batch": 32, "lr": 5e-4, "min_lr": 3e-5, "betas": [0.8, 0.9], "complex_weight": 5.0,
-           "freeze_minutes": 0, "backbone_lr_scale": 0.2, "clip": 10.0, "max_steps": 1000000, "max_minutes": 30,
-           "eval_every": 1000, "seed": 0}
+ "model": {
+  "family": "conv_unet",
+  "dim": 384,
+  "depth": 8,
+  "n_fft": 2048,
+  "hop": 512,
+  "context": true,
+  "new_latents": 2,
+  "noise": true
+ },
+ "data": {
+  "cache_root": null,
+  "dataset": "microtex",
+  "val_items": 512,
+  "seeds": 6
+ },
+ "train": {
+  "stage": "distill",
+  "batch": 32,
+  "lr": 0.0005,
+  "min_lr": 3e-05,
+  "betas": [
+   0.8,
+   0.9
+  ],
+  "complex_weight": 5.0,
+  "backbone_lr_scale": 0.5,
+  "clip": 10.0,
+  "max_steps": 1000000000,
+  "max_minutes": 1000000000,
+  "eval_every": 2000,
+  "seed": 0,
+  "patience": 10,
+  "lr_patience": 4,
+  "lr_factor": 0.5,
+  "min_delta": 0.003,
+  "freeze_steps": 20000
+ }
 }
