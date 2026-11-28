@@ -1,12 +1,20 @@
-"""The surrogate network: music2latent latents of one atom in, the audible samples of one channel out."""
+"""The surrogate network: music2latent latents of one atom in, the audible samples of one channel out.
+Families: convnext and resnet (1-D blocks, inverse STFT head); m2lunet and m2lmini (2-D, the codec's representation)."""
 from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 
 from .blocks.convnext import ConvNeXtBlock
+from .blocks.m2lmini import M2LMini
+from .blocks.m2lunet import M2LUNet
+from .blocks.resnet import ResBlock
 from .geometry import AtomSpec, LATENT_DIM, LATENT_SAMPLES
+from .heads.compressed_head import representation_to_wave
 from .heads.istft_head import ISTFTHead
+
+SEQUENCE = {"convnext": lambda d, depth, i: ConvNeXtBlock(d, depth), "resnet": lambda d, depth, i: ResBlock(d, i)}
+PICTURE = {"m2lunet": M2LUNet, "m2lmini": M2LMini}        # `dim` is the base width; depth, n_fft and hop are unused
 
 
 @dataclass
@@ -33,15 +41,19 @@ class M2LSurrogate(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.spec = AtomSpec(new_latents=cfg.new_latents)
-        d = cfg.dim
-        self.r = LATENT_SAMPLES // cfg.hop                                  # STFT frames per latent
         self.register_buffer("mean", torch.zeros(LATENT_DIM))
         self.register_buffer("std", torch.ones(LATENT_DIM))
+        d = cfg.dim
+        if cfg.family in PICTURE:
+            self.net = PICTURE[cfg.family](d)
+            return
+        block = SEQUENCE[cfg.family]
+        self.r = LATENT_SAMPLES // cfg.hop                                  # STFT frames per latent
         self.inp = nn.Conv1d(LATENT_DIM, d, kernel_size=7, padding=3)
-        self.latent_block = ConvNeXtBlock(d, cfg.depth)
+        self.latent_block = block(d, cfg.depth, 0)
         self.up = nn.Linear(d, self.r * d)                                  # latent rate to frame rate
         self.up_norm = nn.LayerNorm(d)
-        self.blocks = nn.ModuleList([ConvNeXtBlock(d, cfg.depth) for _ in range(cfg.depth)])
+        self.blocks = nn.ModuleList([block(d, cfg.depth, i) for i in range(cfg.depth)])
         self.out_norm = nn.LayerNorm(d)
         self.head = ISTFTHead(d, cfg.n_fft, cfg.hop)
         self.apply(init_weights)
@@ -57,6 +69,10 @@ class M2LSurrogate(nn.Module):
         x = (z - self.mean[None, :, None]) / self.std[None, :, None]
         if not self.cfg.context:
             x = x[..., 4:]                                                  # only the new latents (all audible)
+        if self.cfg.family in PICTURE:
+            if return_spec:
+                raise ValueError(f"{self.cfg.family} has no spectrum to return")
+            return representation_to_wave(self.net(x))[..., -M:]
         h = self.latent_block(self.inp(x))                                  # [B, d, A]
         B, d, A = h.shape
         h = self.up(h.transpose(1, 2)).reshape(B, A * self.r, d)           # [B, F, d]
@@ -80,6 +96,8 @@ class M2LSurrogate(nn.Module):
 def build_model(cfg) -> M2LSurrogate:
     if isinstance(cfg, dict):
         cfg = SurrogateConfig(**cfg)
-    if cfg.family != "convnext":
-        raise ValueError(f"family {cfg.family!r} is not built yet")
+    if cfg.family in PICTURE:
+        return M2LSurrogate(cfg).to(memory_format=torch.channels_last)     # faster 2-D convolutions on a CPU
+    if cfg.family not in SEQUENCE:
+        raise ValueError(f"unknown family {cfg.family!r}")
     return M2LSurrogate(cfg)

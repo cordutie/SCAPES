@@ -19,7 +19,9 @@ from ..export import git_commit
 from ..losses.adversarial import (discriminator_adv, discriminator_total, feature_matching, generator_adv,
                                   generator_total)
 from ..losses.spectral import SpectralLoss
-from ..m2l_surrogate import build_model
+from ..losses.phase import phase_loss
+from ..heads.istft_head import stft_same
+from ..m2l_surrogate import SEQUENCE, build_model
 
 HISTORY_FIELDS = ["step", "wall_s", "loss", "sc", "logmag", "mel", "phase", "g_adv", "g_fm", "d_loss",
                   "grad_norm", "grad_norm_d", "lr", "gpu_peak_gb"]
@@ -102,9 +104,21 @@ def validate(model, loss_fn, cache, items, teacher=None):
             "per_file": {k: sum(v) / len(v) for k, v in per_file.items()}}
 
 
+# the prediction and, when the phase loss is on, its value (iSTFT families only: they can return their spectrum)
+def predict(model, z, target, phase_weight):
+    if phase_weight == 0:
+        return model(z), None
+    pred, S = model(z, return_spec=True)
+    return pred, phase_loss(S, stft_same(target, model.cfg.n_fft, model.cfg.hop))
+
+
 # one spectral step: loss against the target, update of the model
-def spectral_step(model, opt, loss_fn, z, target):
-    losses = loss_fn(model(z), target)
+def spectral_step(model, opt, loss_fn, z, target, phase_weight=0.0):
+    pred, phase = predict(model, z, target, phase_weight)
+    losses = loss_fn(pred, target)
+    if phase is not None:
+        losses["total"] = losses["total"] + phase_weight * phase
+        losses["phase"] = phase
     opt.zero_grad(set_to_none=True)
     losses["total"].backward()
     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"))
@@ -131,7 +145,7 @@ def disc_state(nets):
 
 
 # one adversarial step: a discriminator step on the target and the generated audio, then a generator step
-def gan_step(model, nets, opt_g, opt_d, loss_fn, z, target, device):
+def gan_step(model, nets, opt_g, opt_d, loss_fn, z, target, device, phase_weight=0.0):
     mpd, mrd = nets
     d_params = list(mpd.parameters()) + list(mrd.parameters())
     # bfloat16 only for the multi-period discriminators, and only on CUDA; everything else float32
@@ -152,7 +166,7 @@ def gan_step(model, nets, opt_g, opt_d, loss_fn, z, target, device):
     opt_d.step()
 
     # generator: spectral loss, adversarial hinge and feature matching against the real features (no gradient)
-    pred = model(z)
+    pred, phase = predict(model, z, target, phase_weight)
     losses = loss_fn(pred, target)
     with torch.no_grad():
         with amp:
@@ -167,11 +181,14 @@ def gan_step(model, nets, opt_g, opt_d, loss_fn, z, target, device):
                               [[x.float() for x in f] for f in f_mpd_feats])
     mrd_fm = feature_matching(r_mrd_feats, f_mrd_feats)
     g_total = generator_total(losses["mel"], losses["sc"] + losses["logmag"], mpd_adv, mrd_adv, mpd_fm, mrd_fm)
+    if phase is not None:
+        g_total = g_total + phase_weight * phase
     opt_g.zero_grad(set_to_none=True)
     g_total.backward()
     grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), float("inf"))
     opt_g.step()
-    return {"loss": g_total.detach(), "sc": losses["sc"].detach(), "logmag": losses["logmag"].detach(),
+    extra = {} if phase is None else {"phase": phase.detach()}
+    return {**extra, "loss": g_total.detach(), "sc": losses["sc"].detach(), "logmag": losses["logmag"].detach(),
             "mel": losses["mel"].detach(), "g_adv": (mpd_adv + 0.1 * mrd_adv).detach(),
             "g_fm": (mpd_fm + 0.1 * mrd_fm).detach(), "d_loss": d_loss.detach(), "grad_norm": grad_norm,
             "grad_norm_d": grad_norm_d}
@@ -186,8 +203,8 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
     gan = tr["stage"] == "gan"
     if tr["stage"] not in ("spectral", "gan"):
         raise ValueError(f"stage must be spectral or gan, not {tr['stage']!r}")
-    if tr["phase_weight"] != 0:
-        raise NotImplementedError("the phase loss is built in phase 13")
+    if tr["phase_weight"] != 0 and config["model"].get("family", "convnext") not in SEQUENCE:
+        raise ValueError("the phase loss needs a family with an inverse STFT head")
     if gan and init is None and not resume:
         raise ValueError("the gan stage starts from a checkpoint: give init")
     if not (out / "config.json").exists():
@@ -318,9 +335,9 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
         if gan:
             for g in opt_d.param_groups:
                 g["lr"] = lr_at(tr, state, step)
-            out_step = gan_step(model, nets, opt, opt_d, loss_fn, z, target, device)
+            out_step = gan_step(model, nets, opt, opt_d, loss_fn, z, target, device, tr["phase_weight"])
         else:
-            out_step = spectral_step(model, opt, loss_fn, z, target)
+            out_step = spectral_step(model, opt, loss_fn, z, target, tr["phase_weight"])
         step += 1
         loss_value = float(out_step["loss"])
         if not math.isfinite(loss_value):
