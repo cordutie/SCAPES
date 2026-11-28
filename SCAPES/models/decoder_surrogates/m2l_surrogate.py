@@ -2,7 +2,8 @@
 Families: convnext and resnet (1-D blocks, inverse STFT head); m2lunet and m2lmini (2-D, the codec's representation);
 hybrids of the ConvNeXt with 2-D layers that read the start noise: conv_unet (A, a small UNet corrects its output),
 conv_flat (B, flat convolutions correct it) and conv_head2d (C, a 2-D head replaces the inverse STFT head);
-m2lsmall, music2latent's own decoder narrowed down, a consistency model (training/consistency.py)."""
+m2lsmall, music2latent's own decoder narrowed down, a consistency model (training/consistency.py), and m2lthin, the same
+with only light layers at the full resolution."""
 from dataclasses import dataclass
 
 import torch
@@ -10,6 +11,7 @@ import torch.nn as nn
 
 from .blocks.convnext import ConvNeXtBlock
 from .blocks.m2l_small import M2LSmall, SIGMA_MAX
+from .blocks.m2l_thin import M2LThin
 from .blocks.m2lmini import M2LMini
 from .blocks.m2lunet import M2LUNet
 from .blocks.refine_flat import RefineFlat
@@ -21,8 +23,9 @@ from .heads.istft_head import ISTFTHead
 from .heads.spectral2d_head import Spectral2DHead
 
 SEQUENCE = {"convnext": lambda d, depth, i: ConvNeXtBlock(d, depth), "resnet": lambda d, depth, i: ResBlock(d, i)}
-PICTURE = {"m2lunet": M2LUNet, "m2lmini": M2LMini, "m2lsmall": M2LSmall}   # `dim` is the base width; depth, n_fft and hop are unused
+PICTURE = {"m2lunet": M2LUNet, "m2lmini": M2LMini, "m2lsmall": M2LSmall, "m2lthin": M2LThin}   # `dim` is the base width; depth, n_fft and hop are unused
 REFINERS = {"conv_unet": RefineUNet, "conv_flat": RefineFlat}   # the ConvNeXt, then a correction in 2-D
+CONSISTENCY = ("m2lsmall", "m2lthin")                           # take a noise level; one step from the largest
 HYBRIDS = (*REFINERS, "conv_head2d")                            # `dim` and `depth` are the ConvNeXt's
 TAIL_MARGIN = 8                                                 # frames before the audible ones that the 2-D layers see
 
@@ -58,10 +61,10 @@ class M2LSurrogate(nn.Module):
         self.register_buffer("mean", torch.zeros(LATENT_DIM))
         self.register_buffer("std", torch.ones(LATENT_DIM))
         d = cfg.dim
-        if cfg.family == "m2lsmall":
+        if cfg.family in CONSISTENCY:
             if not cfg.noise:
-                raise ValueError("m2lsmall needs the noise input")
-            self.net = M2LSmall(d)
+                raise ValueError(f"{cfg.family} needs the noise input")
+            self.net = PICTURE[cfg.family](d)
             return
         if cfg.family in PICTURE:
             self.net = PICTURE[cfg.family](d, noise=True) if cfg.noise else PICTURE[cfg.family](d)
@@ -100,9 +103,9 @@ class M2LSurrogate(nn.Module):
         x = (z - self.mean[None, :, None]) / self.std[None, :, None]
         if not self.cfg.context:
             x = x[..., 4:]                                                  # only the new latents (all audible)
-        if self.cfg.family == "m2lsmall":
+        if self.cfg.family in CONSISTENCY:
             if noise is None or return_spec:
-                raise ValueError("m2lsmall needs the noise input and has no spectrum to return")
+                raise ValueError(f"{self.cfg.family} needs the noise input and has no spectrum to return")
             start = noise[..., -8 * x.shape[-1]:] * SIGMA_MAX                 # one step from the largest noise level
             return representation_to_wave(self.net(x, start, start.new_full((len(x),), SIGMA_MAX)))[..., -M:]
         if self.cfg.family in PICTURE:

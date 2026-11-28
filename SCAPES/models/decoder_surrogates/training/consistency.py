@@ -71,7 +71,7 @@ def consistency_loss(net, z, x, delta, tr, gen):
         pyramid = net.decoder(z)
         out = net(z, x + high[:, None, None, None] * e, high, pyramid)
         with torch.no_grad():
-            target = net(z, x + low[:, None, None, None] * e, low, [p.detach() for p in pyramid])
+            target = net(z, x + low[:, None, None, None] * e, low, [None if p is None else p.detach() for p in pyramid])
     diff = (out.float() - target.float()).flatten(1)
     c = tr["huber"] * math.sqrt(diff.shape[1])
     distance = torch.sqrt(diff.square().sum(1) + c * c) - c
