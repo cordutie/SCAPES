@@ -222,9 +222,10 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
 
     # caches and item sets: validation is always the dataset-mode val cache
     root, mode, ds = Path(da["cache_root"]), da["mode"], da["dataset"]
-    train_cache = AtomCache(root / ds / f"train_{mode}.pt", device)
+    # a large training cache stays in host memory (data.cache_device "cpu") and is moved batch by batch
+    train_cache = AtomCache(root / ds / f"train_{mode}.pt", da.get("cache_device") or device)
     val_cache = AtomCache(root / ds / "val_dataset.pt", device)
-    train_items = torch.as_tensor(subset_items(len(train_cache), da["subset"], 0), device=device)
+    train_items = torch.as_tensor(subset_items(len(train_cache), da["subset"], 0), device=train_cache.device)
     val_items = torch.as_tensor(subset_items(len(val_cache), da["val_items"], 0), device=device)
     teacher_tr = teacher_va = None
     if da["target"] != "real":
@@ -324,8 +325,9 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
             done_reason = "max_minutes"
             break
         # one step on a batch drawn uniformly from the training items
-        pick = train_items[torch.randint(len(train_items), (tr["batch"],), generator=gen).to(device)]
+        pick = train_items[torch.randint(len(train_items), (tr["batch"],), generator=gen).to(train_cache.device)]
         z, y = train_cache.batch(pick)
+        z, y = z.to(device), y.to(device)
         if da["latent_noise"] > 0:
             z = z + da["latent_noise"] * model.std[None, :, None] * torch.randn_like(z)
         use_teacher = da["target"] == "teacher" or (da["target"] == "teacher_then_real" and step < da["switch_step"])
