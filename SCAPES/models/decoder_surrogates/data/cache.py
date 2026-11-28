@@ -188,6 +188,15 @@ class AtomCache:
         return self.streams[int(self.stream[item])]["file"]
 
 
+# the cache of a file, whichever codec it holds
+def open_cache(path, device="cpu"):
+    d = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    if d.get("kind") == "spectrostream":
+        from .ss_atoms import SSCache
+        return SSCache(path, d, device)
+    return AtomCache(path, device)
+
+
 # names of the audio files found in these folders, as basenames (for the excluded list)
 def basenames_in(folders) -> list:
     names = set()

@@ -33,7 +33,8 @@ CHECK_EXTRA = {"train": {"train.log_every": 2}, "distill": {"train.freeze_steps"
 
 
 def file_name(name):
-    return f"m2l_decsur_{name}.pt"
+    # names that begin with "ss_" are SpectroStream surrogates
+    return f"ss_decsur_{name[3:]}.pt" if name.startswith("ss_") else f"m2l_decsur_{name}.pt"
 
 
 def stage_command(a, name, phase, stage, out, finished_stages):
@@ -72,10 +73,13 @@ def decoders_new_latents(a):
 def prepare_corpus(a, corpus):
     if (a.cache_root / corpus / "val_dataset.pt").exists():
         return
-    new = decoders_new_latents(a)
-    cmd = [sys.executable, "-m", f"{MODULE}.data.cache", "--new-latents", str(new), "--data-dir",
-           str(a.data_root / corpus), "--dataset", corpus,
-           "--split-by", "time", "--splits", "train", "val", "test", "--cache-root", str(a.cache_root)]
+    if all(n.startswith("ss_") for n in json.loads(a.registry.read_text())):
+        cmd = [sys.executable, "-m", f"{MODULE}.data.ss_cache", "--corpus", str(a.data_root / corpus), "--cache-root",
+               str(a.cache_root)]
+    else:
+        cmd = [sys.executable, "-m", f"{MODULE}.data.cache", "--new-latents", str(decoders_new_latents(a)), "--data-dir",
+               str(a.data_root / corpus), "--dataset", corpus, "--split-by", "time", "--splits", "train", "val", "test",
+               "--cache-root", str(a.cache_root)]
     print(" ".join(cmd), flush=True)
     if not a.plan:
         subprocess.run(cmd, check=True, cwd=REPOSITORY)

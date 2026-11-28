@@ -21,6 +21,7 @@ from .geometry import AtomSpec, LATENT_DIM, LATENT_SAMPLES
 from .heads.compressed_head import representation_to_wave, wave_to_representation
 from .heads.istft_head import ISTFTHead
 from .heads.spectral2d_head import Spectral2DHead
+from .ss_surrogate import FAMILIES as SS_FAMILIES, SSConfig, SSSurrogate
 
 SEQUENCE = {"convnext": lambda d, depth, i: ConvNeXtBlock(d, depth), "resnet": lambda d, depth, i: ResBlock(d, i)}
 PICTURE = {"m2lunet": M2LUNet, "m2lmini": M2LMini, "m2lsmall": M2LSmall, "m2lthin": M2LThin}   # `dim` is the base width; depth, n_fft and hop are unused
@@ -159,6 +160,11 @@ class M2LSurrogate(nn.Module):
 
 # a model from a SurrogateConfig or a dict (which may give only some of its fields)
 def build_model(cfg) -> M2LSurrogate:
+    family = cfg.get("family") if isinstance(cfg, dict) else cfg.family
+    if family in SS_FAMILIES:                       # the SpectroStream surrogate (fields of a shared config are dropped)
+        if isinstance(cfg, dict):
+            cfg = SSConfig(**{k: v for k, v in cfg.items() if k in SSConfig.__dataclass_fields__})
+        return SSSurrogate(cfg)
     if isinstance(cfg, dict):
         cfg = SurrogateConfig(**cfg)
     if cfg.noise and cfg.family == "m2lmini":

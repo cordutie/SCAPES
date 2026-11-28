@@ -3,6 +3,7 @@ import torch
 
 from .geometry import AtomSpec
 from .m2l_surrogate import build_model
+from .ss_codec import SSStreamingDecoder, decode_whole
 from .window import compensation
 
 FORMAT = "scapes-surrogate-v1"
@@ -12,6 +13,8 @@ SHARED_FAMILIES = ("convnext", "resnet")
 
 
 class SurrogateCodec:
+    """A decoder.pt of either codec. For music2latent: decode atoms. For SpectroStream: streaming_decoder and decode."""
+
     def __init__(self, path, device="cpu"):
         d = torch.load(path, map_location="cpu", weights_only=True)
         if not isinstance(d, dict) or d.get("format") != FORMAT:
@@ -21,8 +24,17 @@ class SurrogateCodec:
         self.model.load_state_dict(d["state_dict"])
         self.model.eval()
         self.meta = d["meta"]
+        self.streaming = self.meta.get("codec") == "spectrostream"
+        if self.streaming:
+            self.spec = self.model.spec
+            return
         self.spec = AtomSpec(new_latents=self.meta["new_latents"])
         self.window = compensation(self.spec, self.meta["window"]).to(self.device)
+
+    def streaming_decoder(self, batch_size: int = 1):
+        if not self.streaming:
+            raise ValueError("only a SpectroStream surrogate decodes as a stream")
+        return SSStreamingDecoder(self, batch_size)
 
     # the atom spec of an atom of T latents; an error when this decoder does not serve it
     def spec_of(self, T) -> AtomSpec:
@@ -35,6 +47,8 @@ class SurrogateCodec:
     # z [B, 128, T] with T = atom_latents -> [B, 2, atom_samples]: zeros, then compensation * clamp(f(z), -1, 1)
     # in the last M samples. scale is ignored; seed only matters for a model with a noise input.
     def decode(self, z, scale=None, seed=0):
+        if self.streaming:
+            return decode_whole(self, z)
         spec = self.spec_of(z.shape[-1])
         C, M = spec.atom_samples, spec.audible_samples
         window = self.window if spec == self.spec else compensation(spec, self.meta["window"]).to(self.device)

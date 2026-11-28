@@ -10,7 +10,7 @@ from pathlib import Path
 
 import torch
 
-from ..data.cache import AtomCache
+from ..data.cache import open_cache
 from ..data.splits import subset_items
 from ..discriminators.mpd import MultiPeriodDiscriminator
 from ..discriminators.mrd import MultiResolutionDiscriminator
@@ -223,8 +223,8 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
     # caches and item sets: validation is always the dataset-mode val cache
     root, mode, ds = Path(da["cache_root"]), da["mode"], da["dataset"]
     # a large training cache stays in host memory (data.cache_device "cpu") and is moved batch by batch
-    train_cache = AtomCache(root / ds / f"train_{mode}.pt", da.get("cache_device") or device)
-    val_cache = AtomCache(root / ds / "val_dataset.pt", device)
+    train_cache = open_cache(root / ds / f"train_{mode}.pt", da.get("cache_device") or device)
+    val_cache = open_cache(root / ds / "val_dataset.pt", device)
     train_items = torch.as_tensor(subset_items(len(train_cache), da["subset"], 0), device=train_cache.device)
     val_items = torch.as_tensor(subset_items(len(val_cache), da["val_items"], 0), device=device)
     teacher_tr = teacher_va = None
@@ -272,8 +272,12 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
     # train.select "kad": the best checkpoint and the patience follow KAD on the validation renders, not the loss
     selector = None
     if tr.get("select", "val_loss") == "kad":
-        from ..eval.kad_select import KadSelector
-        selector = KadSelector(val_cache, model.spec, device)
+        if getattr(model, "codec", "music2latent") == "spectrostream":
+            from ..eval.ss_kad_select import SSKadSelector
+            selector = SSKadSelector(val_cache, device)
+        else:
+            from ..eval.kad_select import KadSelector
+            selector = KadSelector(val_cache, model.spec, device)
 
     t0 = time.time()
     done_reason, last_val_step = None, -1

@@ -36,7 +36,8 @@ pkg.__path__ = [decoder_dir]
 sys.modules["surrogate_standalone"] = pkg
 codec_module = importlib.import_module("surrogate_standalone.codec")
 codec = codec_module.SurrogateCodec(decoder, device="cpu")
-z = torch.randn(1, 128, codec.spec.atom_latents, generator=torch.Generator().manual_seed(0))
+shape = (1, 256, 12) if codec.streaming else (1, 128, codec.spec.atom_latents)
+z = torch.randn(*shape, generator=torch.Generator().manual_seed(0))
 y = codec.decode(z, None, 0)
 torch.save({"y": y, "attempted": attempted}, out)
 ''' % (BLOCKED,)
@@ -44,7 +45,8 @@ torch.save({"y": y, "attempted": attempted}, out)
 
 # the seeded latent used by both sides
 def probe_latent(codec):
-    return torch.randn(1, 128, codec.spec.atom_latents, generator=torch.Generator().manual_seed(0))
+    shape = (1, 256, 12) if codec.streaming else (1, 128, codec.spec.atom_latents)
+    return torch.randn(*shape, generator=torch.Generator().manual_seed(0))
 
 
 # {"ok", "forbidden_imported"}: ok when the subprocess decodes with the right shape and equals the in-process decode

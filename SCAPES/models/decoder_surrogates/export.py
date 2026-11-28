@@ -43,7 +43,8 @@ def export_decoder(checkpoint_path, out_path, window="linear", extra_meta=None) 
     model_cfg = config["model"] if "model" in config else config
     model = build_model(model_cfg)
     model.load_state_dict(ckpt["model"])
-    meta = {"codec": "music2latent", "sample_rate": 44100, "new_latents": model.spec.new_latents,
+    meta = {"codec": getattr(model, "codec", "music2latent"), "sample_rate": getattr(model, "sample_rate", 44100),
+            "new_latents": model.spec.new_latents,
             "window": window, "step": int(ckpt.get("step", 0)), "source": str(checkpoint_path),
             "git_commit": git_commit()}
     meta.update(extra_meta or {})

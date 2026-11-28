@@ -1,0 +1,60 @@
+{
+ "ss_convnext": {
+  "what": "this week: causal ConvNeXt surrogate of the SpectroStream decoder (size M); patience with time caps",
+  "base": [
+   {
+    "stage": "spectral",
+    "trainer": "train",
+    "config": "base_spec.json",
+    "also_finished": [
+     "max_minutes"
+    ],
+    "set": {
+     "data.cache_device": "cpu",
+     "train.max_minutes": 120,
+     "model.family": "ss_convnext",
+     "model.dim": 384,
+     "model.depth": 8,
+     "model.n_fft": 1920
+    }
+   },
+   {
+    "stage": "gan",
+    "trainer": "train",
+    "config": "gan.json",
+    "init": "spectral",
+    "also_finished": [
+     "max_minutes"
+    ],
+    "set": {
+     "data.cache_device": "cpu",
+     "train.new_discriminators": true,
+     "train.max_minutes": 240,
+     "model.family": "ss_convnext",
+     "model.dim": 384,
+     "model.depth": 8,
+     "model.n_fft": 1920
+    }
+   }
+  ],
+  "finetune": [
+   {
+    "stage": "gan",
+    "trainer": "train",
+    "config": "gan.json",
+    "init": "base",
+    "also_finished": [
+     "max_minutes"
+    ],
+    "set": {
+     "train.eval_every": 1000,
+     "train.max_minutes": 60,
+     "model.family": "ss_convnext",
+     "model.dim": 384,
+     "model.depth": 8,
+     "model.n_fft": 1920
+    }
+   }
+  ]
+ }
+}
