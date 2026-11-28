@@ -44,34 +44,43 @@ def losses_of(spectral, pred, target, weight):
 
 
 # inputs of a batch: latents and the noise of each seed
-def inputs_of(cache, items, seeds):
-    z, _ = cache.batch(items)
-    return z, noise_for(seeds, 8 * z.shape[-1], z.device)
+def inputs_of(cache, items, seeds, device):
+    z, _ = cache.batch(items.to(cache.device))
+    z = z.to(device)
+    return z, noise_for(seeds, 8 * z.shape[-1], device)
 
 
 # the teacher's audible samples for pairs (items[i], seeds[i]) -> float16 [n, M] on the CPU
 def teacher_audio(cache, teacher, items, seeds, batch=32):
     M = cache.spec.audible_samples
-    out = []
+    out = torch.empty(len(items), M, dtype=torch.float16)
     for k in range(0, len(items), batch):
-        z, noise = inputs_of(cache, items[k:k + batch], seeds[k:k + batch])
-        out.append(teacher(z, noise)[:, -M:].half().cpu())
+        z, noise = inputs_of(cache, items[k:k + batch], seeds[k:k + batch], teacher.device)
+        out[k:k + batch] = teacher(z, noise)[:, -M:].half().cpu()
         if k % (batch * 200) == 0:
             print(f"teacher {k} / {len(items)}", flush=True)
-    return torch.cat(out)
+    return out
 
 
-# the training pairs: item i with noise k has seed i * n_seeds + k; row i * n_seeds + k of the audio. Computed once.
-def train_pairs(root, cache, n_seeds, device):
-    path = root / f"train_dataset_distill{n_seeds}.pt"
+# the training pairs; pair p has the noise of seed p. Either every item with n_seeds noises (item p // n_seeds), or, for a
+# large cache, `pairs` pairs over the items in a fixed random order. -> (items [P] on the CPU, teacher audio [P, M])
+# The audio is computed once and kept next to the cache.
+def train_pairs(root, cache, da, device):
+    n_seeds, pairs = da.get("seeds"), da.get("pairs")
+    if pairs:
+        order = torch.randperm(len(cache), generator=torch.Generator().manual_seed(0))
+        items = order[torch.arange(pairs) % len(cache)]
+        path = root / f"train_dataset_distill_p{pairs}.pt"
+    else:
+        items = torch.arange(len(cache) * n_seeds) // n_seeds
+        path = root / f"train_dataset_distill{n_seeds}.pt"
     if not path.exists():
-        seeds = torch.arange(len(cache) * n_seeds)
-        audio = teacher_audio(cache, OnlineTeacher(device), (seeds // n_seeds).to(device), seeds.tolist())
-        save_torch(path, {"audio": audio, "n_seeds": n_seeds, "items": len(cache)})
+        audio = teacher_audio(cache, OnlineTeacher(device), items, list(range(len(items))))
+        save_torch(path, {"audio": audio, "items": len(cache), "pairs": len(items)})
     d = torch.load(path, map_location="cpu", weights_only=True)
-    if d["items"] != len(cache) or d["n_seeds"] != n_seeds:
+    if d["items"] != len(cache) or len(d["audio"]) != len(items):
         raise ValueError(f"{path} was made for another cache")
-    return d["audio"].to(device)
+    return items, d["audio"].to(cache.device)
 
 
 @torch.no_grad()
@@ -80,7 +89,7 @@ def validate(model, spectral, fixed, weight, batch=32):
     z, noise, y = fixed
     sums = {"val_loss": 0.0, "val_mrstft": 0.0, "val_logmel": 0.0, "val_complex": 0.0}
     for k in range(0, len(z), batch):
-        pred = model(z[k:k + batch], noise=noise[k:k + batch])
+        pred = model(z[k:k + batch], noise=noise[k:k + batch].to(z.device))
         l = losses_of(spectral, pred, y[k:k + batch], weight)
         n = len(pred)
         sums["val_loss"] += float(l["total"]) * n
@@ -91,7 +100,7 @@ def validate(model, spectral, fixed, weight, batch=32):
     return {k: v / len(z) for k, v in sums.items()}
 
 
-def distill(config, out_dir):
+def distill(config, out_dir, init=None):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     if (out / "val.csv").exists():
@@ -102,20 +111,25 @@ def distill(config, out_dir):
     torch.manual_seed(tr["seed"])
     gen = torch.Generator().manual_seed(tr["seed"])
     root = Path(da["cache_root"]) / da["dataset"]
-    train_cache, val_cache = AtomCache(root / "train_dataset.pt", device), AtomCache(root / "val_dataset.pt", device)
-    val_items = torch.as_tensor(subset_items(len(val_cache), da["val_items"], 0), device=device)
-    n_seeds = da["seeds"]
-    targets = train_pairs(root, train_cache, n_seeds, device)
+    # a large training cache stays in host memory (data.cache_device "cpu") and is moved batch by batch
+    train_cache = AtomCache(root / "train_dataset.pt", da.get("cache_device") or device)
+    val_cache = AtomCache(root / "val_dataset.pt", device)
+    val_items = torch.as_tensor(subset_items(len(val_cache), da["val_items"], 0))
+    pair_items, targets = train_pairs(root, train_cache, da, device)
 
     model = build_model(config["model"]).to(device)
-    z = train_cache.latent.float()
-    model.set_normalisation(z.mean((0, 2)), z.std((0, 2)).clamp(min=1e-6))
+    if init is not None:
+        model.load_state_dict(torch.load(init, map_location="cpu", weights_only=True)["model"])
+    else:
+        z = train_cache.latent[::max(1, len(train_cache) // 100000)].float()
+        model.set_normalisation(z.mean((0, 2)), z.std((0, 2)).clamp(min=1e-6))
     opt = torch.optim.AdamW(model.parameters(), lr=tr["lr"], betas=tuple(tr["betas"]))
     spectral = SpectralLoss().to(device)
     # fixed validation pairs
     val_seeds = [VAL_SEED + int(i) for i in val_items]
     y_val = teacher_audio(val_cache, OnlineTeacher(device), val_items, val_seeds).float().to(device)
-    fixed = (*inputs_of(val_cache, val_items, val_seeds), y_val)
+    parts = [inputs_of(val_cache, val_items[k:k + 32], val_seeds[k:k + 32], device) for k in range(0, len(val_items), 32)]
+    fixed = (torch.cat([p[0] for p in parts]), torch.cat([p[1].cpu() for p in parts]), y_val)
     torch.cuda.empty_cache()
 
     t0, step, best, reason = time.time(), 0, math.inf, None
@@ -139,8 +153,8 @@ def distill(config, out_dir):
         for g in opt.param_groups:
             g["lr"] = lr * warm
         pick = torch.randint(len(targets), (tr["batch"],), generator=gen)       # a pair is its own seed
-        z, noise = inputs_of(train_cache, (pick // n_seeds).to(device), pick.tolist())
-        y = targets[pick.to(device)].float()
+        z, noise = inputs_of(train_cache, pair_items[pick], pick.tolist(), device)
+        y = targets[pick.to(targets.device)].to(device).float()
         l = losses_of(spectral, model(z, noise=noise), y, tr["complex_weight"])
         opt.zero_grad(set_to_none=True)
         l["total"].backward()
@@ -174,6 +188,7 @@ def main():
     p = argparse.ArgumentParser(description="Distil the stock decoder into a surrogate with a noise input.")
     p.add_argument("--config", required=True)
     p.add_argument("--out", required=True)
+    p.add_argument("--init")
     p.add_argument("--set", nargs="*", default=[])
     args = p.parse_args()
     config = json.loads(Path(args.config).read_text())
@@ -184,7 +199,7 @@ def main():
             config[part][name] = json.loads(value)
         except ValueError:
             config[part][name] = value
-    print(distill(config, args.out), flush=True)
+    print(distill(config, args.out, init=args.init), flush=True)
 
 
 if __name__ == "__main__":

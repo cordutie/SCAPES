@@ -1,6 +1,7 @@
 """A shrunken music2latent: conditioning decoder and 2-D UNet in one deterministic pass (no noise, no attention)."""
 import math
 
+import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -24,7 +25,7 @@ class Down(nn.Module):
 class M2LUNet(nn.Module):
     """Latents [B, 64, T] -> representation [B, 2, 1024, 8T]."""
 
-    def __init__(self, c):
+    def __init__(self, c, noise=False):
         super().__init__()
         ch = [c * m for m in MULTIPLIERS]
         self.pyramid = Pyramid(ch)
@@ -36,10 +37,18 @@ class M2LUNet(nn.Module):
         self.ups = nn.ModuleList([Up(ch[l + 1], ch[l], l) for l in range(4)])
         self.norm = nn.GroupNorm(2, c)
         self.out = output_conv(c)
+        # the stock decoder's start noise, bin for bin, into the first level (as the original gets it at its input)
+        self.noise_in = nn.Conv2d(2, c, 3, padding=1) if noise else None
 
-    def forward(self, z):
+    # noise [B, 2, 1024, 8T] when the model was made with a noise input
+    def forward(self, z, noise=None):
         p = self.pyramid(z)
-        d = [self.down_blocks[0](self.pd[0](p[0]))]
+        first = self.pd[0](p[0])
+        if self.noise_in is not None:
+            if noise is None:
+                raise ValueError("this model needs the noise input")
+            first = first + self.noise_in(noise.contiguous(memory_format=torch.channels_last))
+        d = [self.down_blocks[0](first)]
         for l in range(1, 5):
             d.append(self.down_blocks[l]((self.downs[l - 1](d[-1]) + self.pd[l](p[l])) / math.sqrt(2)))
         u = self.up_blocks[4]((d[4] + self.pu[4](p[4])) / math.sqrt(2))

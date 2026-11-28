@@ -26,7 +26,7 @@ class SurrogateConfig:
     hop: int = 512
     context: bool = True
     new_latents: int = 2
-    noise: bool = False                  # also reads the start noise of the stock decoder (iSTFT families only)
+    noise: bool = False                  # also reads the start noise of the stock decoder
 
 
 NOISE_BINS = 1024                        # the noise: [B, 2, 1024, 8A] unit normal, one column per frame of hop 512
@@ -49,7 +49,7 @@ class M2LSurrogate(nn.Module):
         self.register_buffer("std", torch.ones(LATENT_DIM))
         d = cfg.dim
         if cfg.family in PICTURE:
-            self.net = PICTURE[cfg.family](d)
+            self.net = PICTURE[cfg.family](d, noise=True) if cfg.noise else PICTURE[cfg.family](d)
             return
         block = SEQUENCE[cfg.family]
         self.r = LATENT_SAMPLES // cfg.hop                                  # STFT frames per latent
@@ -80,7 +80,11 @@ class M2LSurrogate(nn.Module):
         if self.cfg.family in PICTURE:
             if return_spec:
                 raise ValueError(f"{self.cfg.family} has no spectrum to return")
-            return representation_to_wave(self.net(x))[..., -M:]
+            if not self.cfg.noise:
+                return representation_to_wave(self.net(x))[..., -M:]
+            if noise is None:
+                raise ValueError("this model needs the noise input")
+            return representation_to_wave(self.net(x, noise[..., -8 * x.shape[-1]:]))[..., -M:]
         h = self.latent_block(self.inp(x))                                  # [B, d, A]
         B, d, A = h.shape
         h = self.up(h.transpose(1, 2)).reshape(B, A * self.r, d)           # [B, F, d]
@@ -112,7 +116,7 @@ class M2LSurrogate(nn.Module):
 def build_model(cfg) -> M2LSurrogate:
     if isinstance(cfg, dict):
         cfg = SurrogateConfig(**cfg)
-    if cfg.noise and cfg.family not in SEQUENCE:
+    if cfg.noise and cfg.family == "m2lmini":
         raise ValueError(f"family {cfg.family!r} has no noise input")
     if cfg.family in PICTURE:
         return M2LSurrogate(cfg).to(memory_format=torch.channels_last)     # faster 2-D convolutions on a CPU
