@@ -1,0 +1,191 @@
+"""Distillation: the surrogate gets the latents and the stock decoder's start noise, and learns the stock decoder's output
+for that pair. The teacher's outputs are computed once, data.seeds noises per training item, and kept next to the cache;
+a noise is rebuilt from its seed.
+
+    python -m SCAPES.models.decoder_surrogates.training.distill --config configs/distill.json --out DIR [--set a.b=v ...]
+
+Loss: the spectral loss plus complex_weight times the L1 distance of the compressed complex STFTs (this one sees phase).
+Cosine learning rate over max_minutes. Writes val.csv, history.csv, best.pt, last.pt and done.json like the trainer;
+a file called STOP in DIR ends the run."""
+import argparse
+import json
+import math
+import time
+from pathlib import Path
+
+import torch
+
+from ..data.cache import AtomCache
+from ..data.splits import subset_items
+from ..eval.metrics import mr_stft_distance
+from ..heads.istft_head import stft_same
+from ..losses.spectral import SpectralLoss
+from ..m2l_surrogate import build_model
+from .teacher_online import OnlineTeacher, noise_for
+from .train import append_row, save_torch
+
+VAL_FIELDS = ["step", "wall_s", "val_loss", "val_mrstft", "val_logmel", "val_complex"]
+HISTORY_FIELDS = ["step", "wall_s", "loss", "sc", "logmag", "mel", "complex", "lr", "grad_norm"]
+VAL_SEED = 10 ** 9
+
+
+# |X| ** 0.65 * 0.34 with the phase of X, real and imaginary parts [..., 2]
+def compressed(y):
+    X = stft_same(y, 2048, 512)
+    mag = torch.sqrt(X.real ** 2 + X.imag ** 2 + 1e-9)
+    return torch.view_as_real(X * (0.34 * mag ** -0.35))
+
+
+def losses_of(spectral, pred, target, weight):
+    out = spectral(pred, target)
+    out["complex"] = (compressed(pred) - compressed(target)).abs().mean()
+    out["total"] = out["total"] + weight * out["complex"]
+    return out
+
+
+# inputs of a batch: latents and the noise of each seed
+def inputs_of(cache, items, seeds):
+    z, _ = cache.batch(items)
+    return z, noise_for(seeds, 8 * z.shape[-1], z.device)
+
+
+# the teacher's audible samples for pairs (items[i], seeds[i]) -> float16 [n, M] on the CPU
+def teacher_audio(cache, teacher, items, seeds, batch=32):
+    M = cache.spec.audible_samples
+    out = []
+    for k in range(0, len(items), batch):
+        z, noise = inputs_of(cache, items[k:k + batch], seeds[k:k + batch])
+        out.append(teacher(z, noise)[:, -M:].half().cpu())
+        if k % (batch * 200) == 0:
+            print(f"teacher {k} / {len(items)}", flush=True)
+    return torch.cat(out)
+
+
+# the training pairs: item i with noise k has seed i * n_seeds + k; row i * n_seeds + k of the audio. Computed once.
+def train_pairs(root, cache, n_seeds, device):
+    path = root / f"train_dataset_distill{n_seeds}.pt"
+    if not path.exists():
+        seeds = torch.arange(len(cache) * n_seeds)
+        audio = teacher_audio(cache, OnlineTeacher(device), (seeds // n_seeds).to(device), seeds.tolist())
+        save_torch(path, {"audio": audio, "n_seeds": n_seeds, "items": len(cache)})
+    d = torch.load(path, map_location="cpu", weights_only=True)
+    if d["items"] != len(cache) or d["n_seeds"] != n_seeds:
+        raise ValueError(f"{path} was made for another cache")
+    return d["audio"].to(device)
+
+
+@torch.no_grad()
+def validate(model, spectral, fixed, weight, batch=32):
+    model.eval()
+    z, noise, y = fixed
+    sums = {"val_loss": 0.0, "val_mrstft": 0.0, "val_logmel": 0.0, "val_complex": 0.0}
+    for k in range(0, len(z), batch):
+        pred = model(z[k:k + batch], noise=noise[k:k + batch])
+        l = losses_of(spectral, pred, y[k:k + batch], weight)
+        n = len(pred)
+        sums["val_loss"] += float(l["total"]) * n
+        sums["val_mrstft"] += float(mr_stft_distance(pred, y[k:k + batch]).sum())
+        sums["val_logmel"] += float(l["mel"]) * n
+        sums["val_complex"] += float(l["complex"]) * n
+    model.train()
+    return {k: v / len(z) for k, v in sums.items()}
+
+
+def distill(config, out_dir):
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    if (out / "val.csv").exists():
+        raise FileExistsError(f"{out} already holds a run")
+    tr, da = config["train"], config["data"]
+    (out / "config.json").write_text(json.dumps(config, indent=1))
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(tr["seed"])
+    gen = torch.Generator().manual_seed(tr["seed"])
+    root = Path(da["cache_root"]) / da["dataset"]
+    train_cache, val_cache = AtomCache(root / "train_dataset.pt", device), AtomCache(root / "val_dataset.pt", device)
+    val_items = torch.as_tensor(subset_items(len(val_cache), da["val_items"], 0), device=device)
+    n_seeds = da["seeds"]
+    targets = train_pairs(root, train_cache, n_seeds, device)
+
+    model = build_model(config["model"]).to(device)
+    z = train_cache.latent.float()
+    model.set_normalisation(z.mean((0, 2)), z.std((0, 2)).clamp(min=1e-6))
+    opt = torch.optim.AdamW(model.parameters(), lr=tr["lr"], betas=tuple(tr["betas"]))
+    spectral = SpectralLoss().to(device)
+    # fixed validation pairs
+    val_seeds = [VAL_SEED + int(i) for i in val_items]
+    y_val = teacher_audio(val_cache, OnlineTeacher(device), val_items, val_seeds).float().to(device)
+    fixed = (*inputs_of(val_cache, val_items, val_seeds), y_val)
+    torch.cuda.empty_cache()
+
+    t0, step, best, reason = time.time(), 0, math.inf, None
+    max_s = 60 * tr["max_minutes"]
+
+    def check(step_now):
+        nonlocal best
+        v = validate(model, spectral, fixed, tr["complex_weight"])
+        append_row(out / "val.csv", VAL_FIELDS, {"step": step_now, "wall_s": round(time.time() - t0, 1), **v})
+        payload = {"config": config, "model": model.state_dict(), "step": step_now, "val_loss": v["val_loss"]}
+        save_torch(out / "last.pt", payload)
+        if v["val_loss"] < best:
+            best = v["val_loss"]
+            save_torch(out / "best.pt", payload)
+
+    check(0)
+    while reason is None:
+        done_part = min((time.time() - t0) / max_s, 1.0)
+        lr = tr["min_lr"] + 0.5 * (tr["lr"] - tr["min_lr"]) * (1 + math.cos(math.pi * done_part))
+        warm = min(1.0, (step + 1) / 200)
+        for g in opt.param_groups:
+            g["lr"] = lr * warm
+        pick = torch.randint(len(targets), (tr["batch"],), generator=gen)       # a pair is its own seed
+        z, noise = inputs_of(train_cache, (pick // n_seeds).to(device), pick.tolist())
+        y = targets[pick.to(device)].float()
+        l = losses_of(spectral, model(z, noise=noise), y, tr["complex_weight"])
+        opt.zero_grad(set_to_none=True)
+        l["total"].backward()
+        gn = torch.nn.utils.clip_grad_norm_(model.parameters(), tr["clip"])
+        opt.step()
+        step += 1
+        value = float(l["total"].detach())
+        if not math.isfinite(value):
+            reason = "nan"
+            break
+        if step % 100 == 0 or step == 10:
+            append_row(out / "history.csv", HISTORY_FIELDS,
+                       {"step": step, "wall_s": round(time.time() - t0, 1), "loss": value, "sc": float(l["sc"]),
+                        "logmag": float(l["logmag"]), "mel": float(l["mel"]), "complex": float(l["complex"]),
+                        "lr": lr * warm, "grad_norm": float(gn)})
+        if step >= tr["max_steps"]:
+            reason = "max_steps"
+        elif time.time() - t0 >= max_s:
+            reason = "max_minutes"
+        elif (out / "STOP").exists():
+            reason = "stopped"
+        if step % tr["eval_every"] == 0 or reason:
+            check(step)
+    done = {"reason": reason, "step": step, "best_val": best, "minutes": (time.time() - t0) / 60,
+            "peak_gb": torch.cuda.max_memory_allocated() / 2 ** 30 if device.type == "cuda" else 0.0}
+    (out / "done.json").write_text(json.dumps(done, indent=1))
+    return done
+
+
+def main():
+    p = argparse.ArgumentParser(description="Distil the stock decoder into a surrogate with a noise input.")
+    p.add_argument("--config", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--set", nargs="*", default=[])
+    args = p.parse_args()
+    config = json.loads(Path(args.config).read_text())
+    for item in args.set:
+        key, value = item.split("=", 1)
+        part, name = key.split(".", 1)
+        try:
+            config[part][name] = json.loads(value)
+        except ValueError:
+            config[part][name] = value
+    print(distill(config, args.out), flush=True)
+
+
+if __name__ == "__main__":
+    main()

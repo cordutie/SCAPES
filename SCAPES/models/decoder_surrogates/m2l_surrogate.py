@@ -26,6 +26,10 @@ class SurrogateConfig:
     hop: int = 512
     context: bool = True
     new_latents: int = 2
+    noise: bool = False                  # also reads the start noise of the stock decoder (iSTFT families only)
+
+
+NOISE_BINS = 1024                        # the noise: [B, 2, 1024, 8A] unit normal, one column per frame of hop 512
 
 
 # weights: trunc-normal with std 0.02 for linear and conv layers, zero biases
@@ -54,6 +58,10 @@ class M2LSurrogate(nn.Module):
         self.up = nn.Linear(d, self.r * d)                                  # latent rate to frame rate
         self.up_norm = nn.LayerNorm(d)
         self.blocks = nn.ModuleList([block(d, cfg.depth, i) for i in range(cfg.depth)])
+        if cfg.noise:
+            if cfg.hop != 512:
+                raise ValueError("the noise input needs hop 512")
+            self.noise_in = nn.Conv1d(2 * NOISE_BINS, d, kernel_size=1)
         self.out_norm = nn.LayerNorm(d)
         self.head = ISTFTHead(d, cfg.n_fft, cfg.hop)
         self.apply(init_weights)
@@ -64,7 +72,7 @@ class M2LSurrogate(nn.Module):
         self.std.copy_(torch.as_tensor(std, dtype=self.std.dtype))
 
     # z [B, 64, A] raw latents -> audible samples [B, M]; with return_spec also the audible frames of S
-    def forward(self, z, return_spec=False):
+    def forward(self, z, return_spec=False, noise=None):
         M = self.spec.audible_samples
         x = (z - self.mean[None, :, None]) / self.std[None, :, None]
         if not self.cfg.context:
@@ -77,6 +85,11 @@ class M2LSurrogate(nn.Module):
         B, d, A = h.shape
         h = self.up(h.transpose(1, 2)).reshape(B, A * self.r, d)           # [B, F, d]
         h = self.up_norm(h).transpose(1, 2)                                 # [B, d, F]
+        if self.cfg.noise:
+            if noise is None:
+                raise ValueError("this model needs the noise input")
+            n = noise.flatten(1, 2)                                         # [B, 2048, 8 * atom latents]
+            h = h + self.noise_in(n[..., -h.shape[-1]:])
         for block in self.blocks:
             h = block(h)
         h = self.out_norm(h.transpose(1, 2)).transpose(1, 2)
@@ -88,14 +101,19 @@ class M2LSurrogate(nn.Module):
         return wave
 
     # z [B, 128, A]: the two channels, each through the same network -> [B, 2, M]
-    def decode_stereo(self, z):
-        return torch.stack([self.forward(z[:, :LATENT_DIM]), self.forward(z[:, LATENT_DIM:])], dim=1)
+    # noise (models with a noise input): [2B, 2, 1024, 8A], rows in the order left, right of item 0, then of item 1...
+    def decode_stereo(self, z, noise=None):
+        n = (None, None) if noise is None else (noise[0::2], noise[1::2])
+        return torch.stack([self.forward(z[:, :LATENT_DIM], noise=n[0]),
+                            self.forward(z[:, LATENT_DIM:], noise=n[1])], dim=1)
 
 
 # a model from a SurrogateConfig or a dict (which may give only some of its fields)
 def build_model(cfg) -> M2LSurrogate:
     if isinstance(cfg, dict):
         cfg = SurrogateConfig(**cfg)
+    if cfg.noise and cfg.family not in SEQUENCE:
+        raise ValueError(f"family {cfg.family!r} has no noise input")
     if cfg.family in PICTURE:
         return M2LSurrogate(cfg).to(memory_format=torch.channels_last)     # faster 2-D convolutions on a CPU
     if cfg.family not in SEQUENCE:

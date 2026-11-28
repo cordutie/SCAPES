@@ -1,0 +1,7 @@
+{
+ "model": {"family": "convnext", "dim": 384, "depth": 8, "n_fft": 2048, "hop": 512, "context": true, "new_latents": 2,
+           "noise": true},
+ "data": {"cache_root": null, "dataset": "microtex", "val_items": 512, "seeds": 6},
+ "train": {"stage": "distill", "batch": 32, "lr": 5e-4, "min_lr": 3e-5, "betas": [0.8, 0.9], "complex_weight": 5.0,
+           "clip": 10.0, "max_steps": 1000000, "max_minutes": 45, "eval_every": 500, "seed": 0}
+}
