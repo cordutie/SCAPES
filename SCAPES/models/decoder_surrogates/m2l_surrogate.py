@@ -1,5 +1,7 @@
 """The surrogate network: music2latent latents of one atom in, the audible samples of one channel out.
-Families: convnext and resnet (1-D blocks, inverse STFT head); m2lunet and m2lmini (2-D, the codec's representation)."""
+Families: convnext and resnet (1-D blocks, inverse STFT head); m2lunet and m2lmini (2-D, the codec's representation);
+hybrids of the ConvNeXt with 2-D layers that read the start noise: conv_unet (A, a small UNet corrects its output),
+conv_flat (B, flat convolutions correct it) and conv_head2d (C, a 2-D head replaces the inverse STFT head)."""
 from dataclasses import dataclass
 
 import torch
@@ -8,13 +10,19 @@ import torch.nn as nn
 from .blocks.convnext import ConvNeXtBlock
 from .blocks.m2lmini import M2LMini
 from .blocks.m2lunet import M2LUNet
+from .blocks.refine_flat import RefineFlat
+from .blocks.refine_unet import RefineUNet
 from .blocks.resnet import ResBlock
 from .geometry import AtomSpec, LATENT_DIM, LATENT_SAMPLES
-from .heads.compressed_head import representation_to_wave
+from .heads.compressed_head import representation_to_wave, wave_to_representation
 from .heads.istft_head import ISTFTHead
+from .heads.spectral2d_head import Spectral2DHead
 
 SEQUENCE = {"convnext": lambda d, depth, i: ConvNeXtBlock(d, depth), "resnet": lambda d, depth, i: ResBlock(d, i)}
 PICTURE = {"m2lunet": M2LUNet, "m2lmini": M2LMini}        # `dim` is the base width; depth, n_fft and hop are unused
+REFINERS = {"conv_unet": RefineUNet, "conv_flat": RefineFlat}   # the ConvNeXt, then a correction in 2-D
+HYBRIDS = (*REFINERS, "conv_head2d")                            # `dim` and `depth` are the ConvNeXt's
+TAIL_MARGIN = 8                                                 # frames before the audible ones that the 2-D layers see
 
 
 @dataclass
@@ -51,20 +59,28 @@ class M2LSurrogate(nn.Module):
         if cfg.family in PICTURE:
             self.net = PICTURE[cfg.family](d, noise=True) if cfg.noise else PICTURE[cfg.family](d)
             return
-        block = SEQUENCE[cfg.family]
+        hybrid = cfg.family in HYBRIDS
+        if hybrid and not (cfg.noise and cfg.hop == 512):
+            raise ValueError("a hybrid needs the noise input and hop 512")
+        block = SEQUENCE["convnext" if hybrid else cfg.family]
         self.r = LATENT_SAMPLES // cfg.hop                                  # STFT frames per latent
         self.inp = nn.Conv1d(LATENT_DIM, d, kernel_size=7, padding=3)
         self.latent_block = block(d, cfg.depth, 0)
         self.up = nn.Linear(d, self.r * d)                                  # latent rate to frame rate
         self.up_norm = nn.LayerNorm(d)
         self.blocks = nn.ModuleList([block(d, cfg.depth, i) for i in range(cfg.depth)])
-        if cfg.noise:
+        if cfg.noise and not hybrid:
             if cfg.hop != 512:
                 raise ValueError("the noise input needs hop 512")
             self.noise_in = nn.Conv1d(2 * NOISE_BINS, d, kernel_size=1)
         self.out_norm = nn.LayerNorm(d)
-        self.head = ISTFTHead(d, cfg.n_fft, cfg.hop)
+        if cfg.family != "conv_head2d":
+            self.head = ISTFTHead(d, cfg.n_fft, cfg.hop)
         self.apply(init_weights)
+        if cfg.family in REFINERS:                                          # after apply: keeps their own init
+            self.refiner = REFINERS[cfg.family]()
+        if cfg.family == "conv_head2d":
+            self.head2d = Spectral2DHead(d)
 
     # latent statistics per channel, used to standardise the raw latents inside forward
     def set_normalisation(self, mean, std):
@@ -89,7 +105,10 @@ class M2LSurrogate(nn.Module):
         B, d, A = h.shape
         h = self.up(h.transpose(1, 2)).reshape(B, A * self.r, d)           # [B, F, d]
         h = self.up_norm(h).transpose(1, 2)                                 # [B, d, F]
-        if self.cfg.noise:
+        hybrid = self.cfg.family in HYBRIDS
+        if hybrid and (noise is None or return_spec):
+            raise ValueError("a hybrid needs the noise input and has no spectrum to return")
+        if self.cfg.noise and not hybrid:
             if noise is None:
                 raise ValueError("this model needs the noise input")
             n = noise.flatten(1, 2)                                         # [B, 2048, 8 * atom latents]
@@ -97,7 +116,16 @@ class M2LSurrogate(nn.Module):
         for block in self.blocks:
             h = block(h)
         h = self.out_norm(h.transpose(1, 2)).transpose(1, 2)
+        K = min(M // self.cfg.hop + TAIL_MARGIN, h.shape[-1])              # frames the 2-D layers work on
+        if self.cfg.family == "conv_head2d":
+            tail = noise[..., -h.shape[-1]:][..., -K:]
+            return representation_to_wave(self.head2d(h[..., -K:], tail))[..., -M:]
         wave, S = self.head(h)
+        if self.cfg.family in REFINERS:
+            rough = wave_to_representation(wave[..., -K * self.cfg.hop:])
+            tail = noise[..., -h.shape[-1]:][..., -K:]
+            x = torch.cat([rough, tail], dim=1).contiguous(memory_format=torch.channels_last)
+            return representation_to_wave(rough + self.refiner(x))[..., -M:]
         wave = wave[..., -M:]
         if return_spec:
             frames = M // self.cfg.hop
@@ -120,6 +148,6 @@ def build_model(cfg) -> M2LSurrogate:
         raise ValueError(f"family {cfg.family!r} has no noise input")
     if cfg.family in PICTURE:
         return M2LSurrogate(cfg).to(memory_format=torch.channels_last)     # faster 2-D convolutions on a CPU
-    if cfg.family not in SEQUENCE:
+    if cfg.family not in SEQUENCE and cfg.family not in HYBRIDS:
         raise ValueError(f"unknown family {cfg.family!r}")
     return M2LSurrogate(cfg)

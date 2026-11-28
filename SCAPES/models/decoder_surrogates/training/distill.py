@@ -27,6 +27,15 @@ from .train import append_row, save_torch
 VAL_FIELDS = ["step", "wall_s", "val_loss", "val_mrstft", "val_logmel", "val_complex"]
 HISTORY_FIELDS = ["step", "wall_s", "loss", "sc", "logmag", "mel", "complex", "lr", "grad_norm"]
 VAL_SEED = 10 ** 9
+NEW_PARTS = ("refiner.", "head2d.")                          # what a hybrid adds to a ConvNeXt
+
+
+# the weights of a checkpoint; a hybrid may start from a plain ConvNeXt (its new parts stay fresh, an unused head goes)
+def load_initial(model, state):
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    bad = [k for k in missing if not k.startswith(NEW_PARTS)] + [k for k in unexpected if not k.startswith("head.")]
+    if bad or (missing and len(missing) != sum(k.startswith(NEW_PARTS) for k in model.state_dict())):
+        raise ValueError(f"the start checkpoint does not fit this model: {bad[:5] or missing[:5]}")
 
 
 # |X| ** 0.65 * 0.34 with the phase of X, real and imaginary parts [..., 2]
@@ -119,11 +128,18 @@ def distill(config, out_dir, init=None):
 
     model = build_model(config["model"]).to(device)
     if init is not None:
-        model.load_state_dict(torch.load(init, map_location="cpu", weights_only=True)["model"])
+        load_initial(model, torch.load(init, map_location="cpu", weights_only=True)["model"])
     else:
         z = train_cache.latent[::max(1, len(train_cache) // 100000)].float()
         model.set_normalisation(z.mean((0, 2)), z.std((0, 2)).clamp(min=1e-6))
-    opt = torch.optim.AdamW(model.parameters(), lr=tr["lr"], betas=tuple(tr["betas"]))
+    # a hybrid: the new 2-D layers learn first (the rest frozen for freeze_minutes), then all, the rest more slowly
+    new = [p for n, p in model.named_parameters() if n.startswith(NEW_PARTS)]
+    old = [p for n, p in model.named_parameters() if not n.startswith(NEW_PARTS)]
+    groups = [{"params": old, "scale": tr.get("backbone_lr_scale", 1.0) if new else 1.0}]
+    if new:
+        groups.append({"params": new, "scale": 1.0})
+    opt = torch.optim.AdamW(groups, lr=tr["lr"], betas=tuple(tr["betas"]))
+    freeze_s = 60 * tr.get("freeze_minutes", 0) if new else 0
     spectral = SpectralLoss().to(device)
     # fixed validation pairs
     val_seeds = [VAL_SEED + int(i) for i in val_items]
@@ -151,7 +167,10 @@ def distill(config, out_dir, init=None):
         lr = tr["min_lr"] + 0.5 * (tr["lr"] - tr["min_lr"]) * (1 + math.cos(math.pi * done_part))
         warm = min(1.0, (step + 1) / 200)
         for g in opt.param_groups:
-            g["lr"] = lr * warm
+            g["lr"] = lr * warm * g["scale"]
+        frozen = time.time() - t0 < freeze_s
+        for p in old:
+            p.requires_grad_(not frozen)                    # AdamW skips parameters without a gradient
         pick = torch.randint(len(targets), (tr["batch"],), generator=gen)       # a pair is its own seed
         z, noise = inputs_of(train_cache, pair_items[pick], pick.tolist(), device)
         y = targets[pick.to(targets.device)].to(device).float()

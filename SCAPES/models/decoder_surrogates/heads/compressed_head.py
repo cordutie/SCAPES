@@ -23,3 +23,12 @@ def representation_to_wave(rep) -> torch.Tensor:
     norm = F.fold(w2, output_size=(1, total), kernel_size=(1, N_FFT), stride=(1, HOP))
     y = y.reshape(B, total) / norm.reshape(1, total).clamp(min=1e-8)
     return y[:, :T * HOP]
+
+
+# the inverse convention: wave [B, T*HOP] -> rep [B, 2, 1024, T]; frame f starts at sample HOP f, zeros past the end
+def wave_to_representation(y) -> torch.Tensor:
+    frames = F.pad(y.float(), (0, N_FFT - HOP)).unfold(-1, N_FFT, HOP)                 # [B, T, N_FFT]
+    S = torch.fft.rfft(frames * torch.hann_window(N_FFT, device=y.device), dim=-1)[..., :-1].transpose(1, 2)
+    mag = torch.sqrt(S.real ** 2 + S.imag ** 2 + 1e-9)
+    S = S * (BETA * mag ** (ALPHA - 1))
+    return torch.stack([S.real, S.imag], dim=1)                                          # [B, 2, 1024, T]
