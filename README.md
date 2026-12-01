@@ -51,10 +51,14 @@ SCAPES can also be installed as a package, for example by the demos. Install PyT
 
 ```bash
 pip install "audio_codec_wrappers @ git+https://github.com/cordutie/audio_codec_wrappers"
-pip install "scapes[atlas] @ git+https://github.com/cordutie/SCAPES@v0.3.1"
+pip install "scapes[atlas] @ git+https://github.com/cordutie/SCAPES@v0.4.0"
 ```
 
 The package lists only the libraries without a special build. `msclap` (installed with `--no-deps`) and the jax set of SpectroStream are still installed as in the steps above.
+
+Version 0.4.0 adds fast decoder surrogates (`SCAPES/models/decoder_surrogates`): small ConvNeXt decoders that replace the
+music2latent and SpectroStream decoders at run time. A model uses one when it has a `decoder.pt` in its folder; the
+training code and its tests are in the same package.
 
 Check that the installation works:
 
