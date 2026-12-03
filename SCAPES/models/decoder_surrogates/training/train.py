@@ -12,6 +12,7 @@ import torch
 
 from ..data.cache import open_cache
 from ..data.splits import subset_items
+from ..geometry import AtomSpec
 from ..discriminators.mpd import MultiPeriodDiscriminator
 from ..discriminators.mrd import MultiResolutionDiscriminator
 from ..eval.metrics import active_mask, log_mel_distance, mr_stft_distance
@@ -227,6 +228,19 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
     val_cache = open_cache(root / ds / "val_dataset.pt", device)
     train_items = torch.as_tensor(subset_items(len(train_cache), da["subset"], 0), device=train_cache.device)
     val_items = torch.as_tensor(subset_items(len(val_cache), da["val_items"], 0), device=device)
+    # data.extras: atoms of other lengths (another new_latents each, caches under their own cache_root) trained and validated
+    # together with the main ones, so that one decoder serves several conditioning rates; real audio only
+    extras = da.get("extras") or []
+    if extras and da["target"] != "real":
+        raise ValueError("data.extras needs data.target real")
+    extra_train, extra_val, extra_specs = [], [], []
+    for e in extras:
+        tc = open_cache(Path(e["cache_root"]) / ds / f"train_{mode}.pt", da.get("cache_device") or device)
+        vc = open_cache(Path(e["cache_root"]) / ds / "val_dataset.pt", device)
+        extra_train.append((tc, torch.as_tensor(subset_items(len(tc), da["subset"], 0), device=tc.device)))
+        extra_val.append((vc, torch.as_tensor(subset_items(len(vc), da["val_items"], 0), device=device)))
+        extra_specs.append(AtomSpec(new_latents=e["new_latents"]))
+    lengths = [(train_cache, train_items)] + extra_train
     teacher_tr = teacher_va = None
     if da["target"] != "real":
         teacher_tr = load_teacher(root / ds / f"train_{mode}_teacher0.pt", len(train_cache), device)
@@ -277,7 +291,9 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
             selector = SSKadSelector(val_cache, device)
         else:
             from ..eval.kad_select import KadSelector
-            selector = KadSelector(val_cache, model.spec, device)
+            selectors = [KadSelector(val_cache, model.spec, device)] + [KadSelector(c, sp, device) for (c, _), sp
+                                                                          in zip(extra_val, extra_specs)]
+            selector = lambda m: sum(f(m) for f in selectors) / len(selectors)       # the mean over the atom lengths
 
     t0 = time.time()
     done_reason, last_val_step = None, -1
@@ -287,6 +303,13 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
     def run_validation(step_now):
         nonlocal last_val_step
         v = validate(model, loss_fn, val_cache, val_items, teacher_va)
+        for c, it in extra_val:                                    # the mean over the atom lengths
+            w = validate(model, loss_fn, c, it)
+            for key in ("val_loss", "val_mrstft", "val_logmel"):
+                v[key] += w[key]
+            v["n_active"] += w["n_active"]
+        for key in ("val_loss", "val_mrstft", "val_logmel"):
+            v[key] /= 1 + len(extra_val)
         last_val_step = step_now
         append_row(out / "val.csv", VAL_FIELDS, {"step": step_now, "wall_s": round(time.time() - t0, 1),
                                                  "val_loss": v["val_loss"], "val_mrstft": v["val_mrstft"],
@@ -338,8 +361,10 @@ def train(config: dict, out_dir, init=None, resume=False) -> dict:
             done_reason = "max_minutes"
             break
         # one step on a batch drawn uniformly from the training items
-        pick = train_items[torch.randint(len(train_items), (tr["batch"],), generator=gen).to(train_cache.device)]
-        z, y = train_cache.batch(pick)
+        which = int(torch.randint(len(lengths), (1,), generator=gen)) if extras else 0      # one atom length per step
+        cache_k, items_k = lengths[which]
+        pick = items_k[torch.randint(len(items_k), (tr["batch"],), generator=gen).to(cache_k.device)]
+        z, y = cache_k.batch(pick)
         z, y = z.to(device), y.to(device)
         if da["latent_noise"] > 0:
             z = z + da["latent_noise"] * model.std[None, :, None] * torch.randn_like(z)

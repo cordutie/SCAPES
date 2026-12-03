@@ -379,8 +379,10 @@ def train_in_build(wav_path, build_path, config_path, resume=None, max_steps=Non
     model_dir.parent.mkdir(parents=True, exist_ok=True)
     print(f"Model folder: {model_dir}")
     cherry = specs["cherry_picking"] or None
-    return run_training(dataset, model_dir, config_dir=config_path, resume=resume, max_steps=max_steps,
-                        cherry_csv=cherry)
+    out = run_training(dataset, model_dir, config_dir=config_path, resume=resume, max_steps=max_steps, cherry_csv=cherry)
+    from SCAPES.training.model_info import write_model_info
+    write_model_info(out, wav_path.name)                      # model.txt: the dataset, codec, rate and memory, for the model menus
+    return out
 
 
 # Number of generation units that cover `seconds` of audio: AR blocks of B frames, or atoms placed H frames apart

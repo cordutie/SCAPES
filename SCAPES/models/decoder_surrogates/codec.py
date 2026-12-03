@@ -7,8 +7,8 @@ from .ss_codec import SSStreamingDecoder, decode_whole
 from .window import compensation
 
 FORMAT = "scapes-surrogate-v1"
-# atom lengths one decoder serves besides its own: 8 latents (5 Hz) and 11 (2 Hz); the 1-D families take any of them
-SHARED_ATOMS = (8, 11)
+# atom lengths one decoder serves besides its own: 6 latents (10 Hz), 8 (5 Hz) and 11 (2 Hz); the 1-D families take any of them
+SHARED_ATOMS = (6, 8, 11)
 SHARED_FAMILIES = ("convnext", "resnet")
 
 
@@ -41,7 +41,7 @@ class SurrogateCodec:
         if T == self.spec.atom_latents:
             return self.spec
         if self.model.cfg.family in SHARED_FAMILIES and self.model.cfg.context and T in SHARED_ATOMS:
-            return AtomSpec(new_latents=T - 6)                     # 4 overlapped and 2 crossfade latents
+            return AtomSpec(new_latents=T - 6 if T > 6 else 1)     # 4 overlapped and 2 crossfade latents (1 at 10 Hz)
         raise ValueError(f"expected {self.spec.atom_latents} latents per atom, got {T}")
 
     # z [B, 128, T] with T = atom_latents -> [B, 2, atom_samples]: zeros, then compensation * clamp(f(z), -1, 1)
