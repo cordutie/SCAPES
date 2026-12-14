@@ -75,6 +75,7 @@ class FlowTrainer:
         self.device = device
         self.context_source = config.context_source
         self.past_dropout = config.past_dropout
+        self.past_mode = config.past_mode
         self.conditioning_dropout = config.conditioning_dropout
         self.past_noise = config.past_noise
         self.max_steps = config.max_steps
@@ -296,6 +297,7 @@ class FlowTrainer:
             f"model.nhead = {self.model_config['nhead']}",
             f"model.num_layers = {self.model_config['num_layers']}",
             f"model.dim_feedforward = {self.model_config['dim_feedforward']}",
+            f'model.past_mode = "{self.past_mode}"',
             "",
             "# ─── LocalEncoder architecture ───",
             f"local_encoder.hidden_dim = {self.encoder_config['hidden_dim']}",
@@ -395,6 +397,11 @@ class FlowTrainer:
             prefix = pm[:, -1, :, -self.prefix_frames:].transpose(1, 2).contiguous()
 
         encoded_past = self.local_encoder(pm)
+        if self.past_mode == "mask":      # the mask travels with the encoded past, as a flag channel (1 = not attended)
+            if mask is None:
+                mask = torch.zeros(B, T if ar else N, dtype=torch.bool, device=pm.device)
+            m = mask[:, None, :, None] if ar else mask[:, :, None, None]
+            return torch.cat([encoded_past, m.expand(-1, -1, encoded_past.size(2), 1).to(encoded_past.dtype)], -1), prefix
         if mask is not None:
             m = mask[:, None, :, None] if ar else mask[:, :, None, None]
             encoded_past = torch.where(m, self.model.null_past_embed[:, :, :encoded_past.size(2)], encoded_past)

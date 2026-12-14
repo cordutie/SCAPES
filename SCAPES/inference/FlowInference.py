@@ -451,6 +451,7 @@ class FlowInference:
             dim_feedforward=arch["dim_feedforward"],
             memory_frames=geom.memory_frames if geom.mode == "autoregressive" else None,
             device=device,
+            past_mode=str(_get_nested(raw, ["model", "past_mode"], "null")),
         ).to(device).eval()
         if self.verbose:
             for m in [self.local_encoder, self.model]:
@@ -688,13 +689,26 @@ class FlowInference:
         keep = self.past_kept(past_seconds)
         num_nulls = max(M - t, M - keep, 0)
         num_nulls = min(num_nulls, M)
+        mask_mode = self.model.past_mode == "mask"
         if num_nulls == M:
-            return self.model.null_past_embed.expand(1, M, -1, -1), None
-        real = torch.stack([self._encoded_atom(timeline, i) for i in range(t - M + num_nulls, t)], 0).unsqueeze(0)
+            real = None
+        else:
+            real = torch.stack([self._encoded_atom(timeline, i) for i in range(t - M + num_nulls, t)], 0).unsqueeze(0)
         if num_nulls == 0:
-            return real, None
+            return (self._flagged(real, 0), None) if mask_mode else (real, None)
+        if mask_mode:       # the dropped atoms are not attended: zeros stand in, the flag channel says so
+            T = real.size(2) if real is not None else self.geom.unit_frames
+            filler = torch.zeros(1, num_nulls, T, self.model.null_past_embed.size(-1), device=self.device)
+            enc = filler if real is None else torch.cat([filler, real], 1)
+            return self._flagged(enc, num_nulls), None
         nulls = self.model.null_past_embed.expand(1, num_nulls, -1, -1)
-        return torch.cat([nulls, real], 1), None
+        return (nulls if real is None else torch.cat([nulls, real], 1)), None
+
+    # mask mode: the encoded past [1, N, T, d] with the flag channel (1 for the first n_masked units)
+    def _flagged(self, enc, n_masked):
+        flag = torch.zeros(*enc.shape[:3], 1, device=enc.device, dtype=enc.dtype)
+        flag[:, :n_masked] = 1
+        return torch.cat([enc, flag], -1)
 
     # AR: one window of the last W frames. When fewer exist (t*B < W) the missing oldest frames are zeros and masked, as
     # in training (generation-start condition); the knob masks more of the oldest ones. The clean prefix is the last o frames
@@ -712,8 +726,10 @@ class FlowInference:
             past = past.clone()
             past[..., :masked_n] = 0
         encoded_past = self.local_encoder(past.unsqueeze(1))              # [1, 1, W, d_model]
-        if masked_n > 0:
-            masked = (torch.arange(W, device=self.device) < masked_n).view(1, 1, W, 1)
+        masked = (torch.arange(W, device=self.device) < masked_n).view(1, 1, W, 1)
+        if self.model.past_mode == "mask":
+            encoded_past = torch.cat([encoded_past, masked.to(encoded_past.dtype)], -1)
+        elif masked_n > 0:
             encoded_past = torch.where(masked, self.model.null_past_embed[:, :, :W], encoded_past)
         prefix = past[..., -o:].transpose(1, 2).contiguous() if o > 0 else None
         return encoded_past, prefix
