@@ -153,7 +153,7 @@ def main():
     p.add_argument("--store", required=True, type=Path)
     p.add_argument("--data-root", type=Path, default=REPOSITORY.parent / "data" / "datasets")
     p.add_argument("--weights", type=Path, default=PACKAGE / "weights")
-    p.add_argument("--phase", nargs="+", choices=PHASES, default=list(PHASES))
+    p.add_argument("--phase", nargs="+", default=list(PHASES), help="base, or the name of a corpus folder under --data-root")
     p.add_argument("--only", nargs="+")
     p.add_argument("--registry", type=Path, default=PACKAGE / "configs" / "decoders.json")
     p.add_argument("--base-set", default=BASE_SET)

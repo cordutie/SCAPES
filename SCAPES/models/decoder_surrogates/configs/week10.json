@@ -1,0 +1,81 @@
+{
+ "convnext": {
+  "what": "10 Hz week: one ConvNeXt per corpus for 2, 5 and 10 Hz (atoms of 11, 8 and 6 latents, trained together); patience with time caps",
+  "base": [
+   {
+    "stage": "spectral",
+    "trainer": "train",
+    "config": "base_spec.json",
+    "also_finished": [
+     "max_minutes"
+    ],
+    "set": {
+     "model.new_latents": 5,
+     "data.cache_device": "cpu",
+     "train.max_minutes": 120,
+     "data.extras": [
+      {
+       "new_latents": 2,
+       "cache_root": "/home/esteban/Documents/projects/dev_SCAPES/claude_logs/res_eng_02_m2l_surrogate/training_runs/_cache8"
+      },
+      {
+       "new_latents": 1,
+       "cache_root": "/home/esteban/Documents/projects/dev_SCAPES/claude_logs/res_eng_02_m2l_surrogate/training_runs/_cache6"
+      }
+     ]
+    }
+   },
+   {
+    "stage": "gan",
+    "trainer": "train",
+    "config": "gan.json",
+    "init": "spectral",
+    "also_finished": [
+     "max_minutes"
+    ],
+    "set": {
+     "model.new_latents": 5,
+     "data.cache_device": "cpu",
+     "train.new_discriminators": true,
+     "train.max_minutes": 240,
+     "data.extras": [
+      {
+       "new_latents": 2,
+       "cache_root": "/home/esteban/Documents/projects/dev_SCAPES/claude_logs/res_eng_02_m2l_surrogate/training_runs/_cache8"
+      },
+      {
+       "new_latents": 1,
+       "cache_root": "/home/esteban/Documents/projects/dev_SCAPES/claude_logs/res_eng_02_m2l_surrogate/training_runs/_cache6"
+      }
+     ]
+    }
+   }
+  ],
+  "finetune": [
+   {
+    "stage": "gan",
+    "trainer": "train",
+    "config": "gan.json",
+    "init": "base",
+    "also_finished": [
+     "max_minutes"
+    ],
+    "set": {
+     "model.new_latents": 5,
+     "train.eval_every": 1000,
+     "train.max_minutes": 60,
+     "data.extras": [
+      {
+       "new_latents": 2,
+       "cache_root": "/home/esteban/Documents/projects/dev_SCAPES/claude_logs/res_eng_02_m2l_surrogate/training_runs/_cache8"
+      },
+      {
+       "new_latents": 1,
+       "cache_root": "/home/esteban/Documents/projects/dev_SCAPES/claude_logs/res_eng_02_m2l_surrogate/training_runs/_cache6"
+      }
+     ]
+    }
+   }
+  ]
+ }
+}
