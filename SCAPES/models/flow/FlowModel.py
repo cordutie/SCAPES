@@ -3,7 +3,8 @@ from typing import Optional
 import torch
 import torch.nn as nn
 from SCAPES.models.flow.PosEnc import MemoryPositionalEncoding, RotaryEmbedding
-from SCAPES.auxiliar.ode_utils import sample_with_ode_capped
+from SCAPES.models.flow.cross_attention_cache import project_memory, attend_cached
+from SCAPES.auxiliar.ode_solvers import integrate
 from SCAPES.data.config_loader import TrainingConfig
 import json
 
@@ -69,13 +70,19 @@ class TransformerLayer(nn.Module):
             nn.Dropout(dropout)
         )
 
-    def forward(self, x: torch.Tensor, memory: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+    def project_memory(self, memory: torch.Tensor):
+        return project_memory(self.cross_attn, memory)
+
+    def forward(self, x: torch.Tensor, memory: Optional[torch.Tensor], cond: torch.Tensor, kv=None) -> torch.Tensor:
         x_norm = self.norm1(x, cond)
         attn_out, _ = self.self_attn(x_norm, x_norm, x_norm)
         x = x + attn_out
 
         x_norm = self.norm2(x, cond)
-        cross_out, _ = self.cross_attn(x_norm, memory, memory)
+        if kv is not None:      # generation: keys and values of the memory, projected once per unit
+            cross_out = attend_cached(self.cross_attn, x_norm, kv)
+        else:
+            cross_out, _ = self.cross_attn(x_norm, memory, memory)
         x = x + cross_out
 
         x_norm = self.norm3(x, cond)
@@ -129,9 +136,10 @@ class VectorField(nn.Module):
     def forward(
         self,
         noisy_target: torch.Tensor,
-        precomputed_memory: torch.Tensor,
+        precomputed_memory: Optional[torch.Tensor],
         context_vector: torch.Tensor,
         s: torch.Tensor,
+        kv_cache=None,
     ) -> torch.Tensor:
         B, T_new, _ = noisy_target.shape
 
@@ -144,12 +152,15 @@ class VectorField(nn.Module):
         x_fake_4d = self.target_rope.apply_rotary(x_fake_4d)
         x = x_fake_4d.squeeze(1)
 
-        for layer in self.layers:
-            x = layer(x, memory=precomputed_memory, cond=cond)
+        for i, layer in enumerate(self.layers):
+            x = layer(x, memory=precomputed_memory, cond=cond, kv=None if kv_cache is None else kv_cache[i])
 
         x = self.final_norm(x, cond)
         velocity_field = self.output_proj(x)
         return velocity_field
+
+    def project_memory(self, memory: torch.Tensor):
+        return [layer.project_memory(memory) for layer in self.layers]
 
 
 class FlowModel(nn.Module):
@@ -209,11 +220,15 @@ class FlowModel(nn.Module):
         precomputed_memory = self.prepare_memory(encoded_past)
         return self.transformer(x_t, precomputed_memory, context_vector, s)
 
+    # context_dict: memory, kv (cached keys/values of the memory), clap, cfg_scale, cfg_active (False: this call skips the
+    # unconditional pass), prefix. The conditional and the unconditional pass run as one batch of 2.
     def vector_field(self, x, s, context_dict):
-        precomputed_memory = context_dict['memory']
-        clap_context       = context_dict['clap']
-        cfg_scale          = context_dict.get('cfg_scale', 1.0)   # 1.0: guidance off
-        prefix             = context_dict.get('prefix', None)
+        memory = context_dict['memory']
+        kv = context_dict.get('kv')
+        clap_context = context_dict['clap']
+        cfg_scale = context_dict.get('cfg_scale', 1.0)   # 1.0: guidance off
+        use_cfg = cfg_scale != 1.0 and context_dict.get('cfg_active', True)
+        prefix = context_dict.get('prefix', None)
 
         # With a prefix the transformer sees cat([prefix, x]) and only the last positions (those of x) are used
         if prefix is not None:
@@ -222,35 +237,28 @@ class FlowModel(nn.Module):
         else:
             o = 0
 
-        if cfg_scale == 1.0:
-            return self.transformer(x, precomputed_memory, clap_context, s)[:, o:]
+        if not use_cfg:
+            return self.transformer(x, memory, clap_context, s, kv_cache=kv)[:, o:]
 
-        v_cond = self.transformer(x, precomputed_memory, clap_context, s)[:, o:]
-
-        null_clap = torch.zeros_like(clap_context)
-        v_uncond = self.transformer(x, precomputed_memory, null_clap, s)[:, o:]
-
+        B = x.size(0)
+        out = self.transformer(torch.cat([x, x], 0), memory, torch.cat([clap_context, torch.zeros_like(clap_context)], 0),
+                               torch.cat([s, s], 0), kv_cache=kv)[:, o:]
+        v_cond, v_uncond = out[:B], out[B:]
         return v_uncond + cfg_scale * (v_cond - v_uncond)
 
     # prefix: None or [B, o, frame_dim], clean frames fed before x at every vector-field evaluation (AR fallback).
     # x0 and the result are [B, U, frame_dim]; prefix=None is V1's behaviour.
+    # solver / schedule / cfg_mode: see SCAPES.auxiliar.ode_solvers (defaults: Euler, uniform steps, guidance on every step).
     @torch.no_grad()
-    def generate(self, x0, encoded_past, clap_context, max_nfe=16, cfg_scale=1.0, prefix=None):
+    def generate(self, x0, encoded_past, clap_context, max_nfe=16, cfg_scale=1.0, prefix=None,
+                 solver="euler", schedule="uniform", cfg_mode="all"):
         memory = self.prepare_memory(encoded_past)
 
         context_dict = {
             'memory': memory,
+            'kv': self.transformer.project_memory(memory),
             'clap': clap_context,
             'cfg_scale': cfg_scale,
             'prefix': prefix
         }
-
-        x1 = sample_with_ode_capped(
-            u=self.vector_field,
-            x0=x0,
-            context=context_dict,
-            max_nfe=max_nfe,
-            method='euler',
-            step_size=1.0/max_nfe
-        )
-        return x1
+        return integrate(self.vector_field, x0, context_dict, nfe=max_nfe, solver=solver, schedule=schedule, cfg_mode=cfg_mode)

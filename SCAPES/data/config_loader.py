@@ -303,7 +303,7 @@ class TrainingConfig:
     epochs: int = 400   # training.max_epochs: the run stops earlier by patience (FlowTrainer.train, patience 10)
     batch_size: Union[int, str] = "auto"   # "auto": from the free GPU memory (on CPU: 128)
     learning_rate: float = 1e-4
-    past_dropout: float = 0.25
+    past_dropout: float = 0.5
     conditioning_dropout: float = 0.2
     audio_val_freq: int = 15
     val_nfe: int = 16

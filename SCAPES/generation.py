@@ -32,10 +32,10 @@ class CodecSpec:
 
 _AR, _AT = "autoregressive", "atoms"
 CODECS = {
-    "encodec24": CodecSpec("encodec24", _AR, "encodec24k", 24000, 320, None, None, 5, 1.0, True, 0.1),
-    "spectrostream": CodecSpec("spectrostream", _AR, "spectrostream", 48000, 1920, None, None, 2, 1.0, True, 0.1),
-    "encodec48": CodecSpec("encodec48", _AT, "encodec48k", 48000, 320, 15, 30, 8, 0.5, False, 0.0),
-    "music2latent": CodecSpec("music2latent", _AT, "music2latent", 44100, 4096, 2, 6, 1, 0.5, True, 0.0),
+    "encodec24": CodecSpec("encodec24", _AR, "encodec24k", 24000, 320, None, None, 5, 2.0, True, 0.1),
+    "spectrostream": CodecSpec("spectrostream", _AR, "spectrostream", 48000, 1920, None, None, 2, 2.0, True, 0.1),
+    "encodec48": CodecSpec("encodec48", _AT, "encodec48k", 48000, 320, 15, 30, 8, 2.0, False, 0.0),
+    "music2latent": CodecSpec("music2latent", _AT, "music2latent", 44100, 4096, 2, 6, 1, 2.0, True, 0.0),
     "toy_causal": CodecSpec("toy_causal", _AR, "toy_causal", 8000, 8, None, None, 1, 1.0, True, 0.1, user=False),
     "toy_noncausal": CodecSpec("toy_noncausal", _AT, "toy_noncausal", 8000, 8, 4, 12, 1, 0.5, True, 0.0, user=False),
 }

@@ -459,6 +459,12 @@ class FlowInference:
 
         self.timeline: List[Dict[str, Any]] = []
 
+        # Generation options, read at every step. past_seconds: how much of the past is attended (None: all of the
+        # memory the model was built for, 0: none); solver, schedule and cfg_mode: SCAPES.auxiliar.ode_solvers.
+        self.past_seconds: Optional[float] = None
+        self.solver, self.schedule, self.cfg_mode = "euler", "uniform", "all"
+        self._enc_cache: Dict[int, Any] = {}      # atoms: encoded past of each atom of the timeline, by index
+
     # The codec and CLAP are loaded at first use
     @property
     def codec(self):
@@ -640,23 +646,60 @@ class FlowInference:
         step = timeline[i]
         return (step["atom_given"] if step["TF"] else step["atom_generated"]).to(self.device)
 
-    # Atoms: the M previous atoms (zeros before the start) -> encoded past [1, M, T', d]; the missing ones are null
-    def _atoms_past(self, timeline, t):
+    # Units of the past that the knob keeps: atoms (newest first) or, in AR mode, frames (a multiple of the block size).
+    def past_kept(self, seconds: Optional[float]) -> int:
+        g, res = self.geom, self.geom.resolution
+        if res.mode == "atoms":
+            full = g.memory_units
+        else:
+            full = g.memory_frames
+        if seconds is None:
+            return full
+        if seconds <= 0:
+            return 0
+        m = math.ceil(seconds * res.latent_rate - 1e-9)                     # latents of past
+        if res.mode == "atoms":
+            return min(full, max(1, -(-(m - res.crossfade) // res.n)))
+        B = g.unit_frames
+        return min(full, -(-m // B) * B)
+
+    def past_seconds_max(self) -> float:
+        """Seconds of past the model attends when nothing is limited."""
+        res = self.geom.resolution
+        return res.memory_latents / res.latent_rate
+
+    # Encoded atom i of the timeline (cached: the encoder acts on each atom alone, and an atom does not change once made)
+    def _encoded_atom(self, timeline, i):
+        a = self._unit_at(timeline, i)
+        hit = self._enc_cache.get(i)
+        if hit is not None and hit[0] is a:
+            return hit[1]
+        e = self.local_encoder(a.unsqueeze(0))[0, 0]                        # [T', d]
+        self._enc_cache[i] = (a, e)
+        for k in [k for k in self._enc_cache if k < i - 2 * self.geom.memory_units - 2]:
+            del self._enc_cache[k]
+        return e
+
+    # Atoms: the M previous atoms -> encoded past [1, M, T', d]; the missing (before the start) and the ones the knob drops
+    # (the oldest) are the null embedding, as in training.
+    def _atoms_past(self, timeline, t, past_seconds=None):
         g = self.geom
         M = g.memory_units
-        dummy_atom = torch.zeros(1, g.frame_dim, g.unit_frames, device=self.device)
-        past_atoms = [dummy_atom if i < 0 else self._unit_at(timeline, i) for i in range(t - M, t)]
-        past_buffer = torch.cat(past_atoms, dim=0).unsqueeze(0)
-
-        encoded_past = self.local_encoder(past_buffer)
-        num_nulls = max(0, M - t)
-        if num_nulls > 0:
-            encoded_past[:, :num_nulls, :, :] = self.model.null_past_embed
-        return encoded_past, None
+        keep = self.past_kept(past_seconds)
+        num_nulls = max(M - t, M - keep, 0)
+        num_nulls = min(num_nulls, M)
+        if num_nulls == M:
+            return self.model.null_past_embed.expand(1, M, -1, -1), None
+        real = torch.stack([self._encoded_atom(timeline, i) for i in range(t - M + num_nulls, t)], 0).unsqueeze(0)
+        if num_nulls == 0:
+            return real, None
+        nulls = self.model.null_past_embed.expand(1, num_nulls, -1, -1)
+        return torch.cat([nulls, real], 1), None
 
     # AR: one window of the last W frames. When fewer exist (t*B < W) the missing oldest frames are zeros and masked, as
-    # in training (generation-start condition). The clean prefix is the last o frames of that window (zeros if missing).
-    def _ar_past(self, timeline, t):
+    # in training (generation-start condition); the knob masks more of the oldest ones. The clean prefix is the last o frames
+    # of that window (zeros if missing).
+    def _ar_past(self, timeline, t, past_seconds=None):
         g = self.geom
         W, o = g.memory_frames, g.prefix_frames
         frames = [self._unit_at(timeline, i) for i in range(t)]
@@ -664,9 +707,13 @@ class FlowInference:
         missing = W - past.shape[-1]
         if missing > 0:
             past = F.pad(past, (missing, 0))
+        masked_n = max(missing, W - self.past_kept(past_seconds))
+        if masked_n > missing:
+            past = past.clone()
+            past[..., :masked_n] = 0
         encoded_past = self.local_encoder(past.unsqueeze(1))              # [1, 1, W, d_model]
-        if missing > 0:
-            masked = (torch.arange(W, device=self.device) < missing).view(1, 1, W, 1)
+        if masked_n > 0:
+            masked = (torch.arange(W, device=self.device) < masked_n).view(1, 1, W, 1)
             encoded_past = torch.where(masked, self.model.null_past_embed[:, :, :W], encoded_past)
         prefix = past[..., -o:].transpose(1, 2).contiguous() if o > 0 else None
         return encoded_past, prefix
@@ -678,9 +725,9 @@ class FlowInference:
     def generate_step(self, timeline: List[Dict[str, Any]], t: int, NFE: int = 32, cfg_scale: float = 1.0):
         g = self.geom
         if g.mode == "autoregressive":
-            encoded_past, prefix = self._ar_past(timeline, t)
+            encoded_past, prefix = self._ar_past(timeline, t, self.past_seconds)
         else:
-            encoded_past, prefix = self._atoms_past(timeline, t)
+            encoded_past, prefix = self._atoms_past(timeline, t, self.past_seconds)
 
         context = timeline[t]["context_embedding"].to(self.device)
         if context.dim() == 1:
@@ -695,6 +742,9 @@ class FlowInference:
             max_nfe=NFE,
             cfg_scale=cfg_scale,
             prefix=prefix,
+            solver=self.solver,
+            schedule=self.schedule,
+            cfg_mode=self.cfg_mode,
         )
 
         timeline[t]["atom_generated"] = pred.transpose(1, 2)
