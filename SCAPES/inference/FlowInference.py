@@ -16,6 +16,7 @@ from SCAPES.data.geometry import geometry_from_inference_gin, resolve_geometry
 from SCAPES.data.representations import frames_to_samples_48k
 from SCAPES.data.geometry import atom_count
 from SCAPES.auxiliar.atlas import Atlas
+from SCAPES.auxiliar.step_timer import StepTimer
 from SCAPES.models.flow.FlowModel import FlowModel
 from SCAPES.models.factorization.LocalEncoder import LocalEncoder
 from SCAPES.inference.render import StreamRenderer, render_atoms
@@ -451,7 +452,6 @@ class FlowInference:
             dim_feedforward=arch["dim_feedforward"],
             memory_frames=geom.memory_frames if geom.mode == "autoregressive" else None,
             device=device,
-            past_mode=str(_get_nested(raw, ["model", "past_mode"], "null")),
         ).to(device).eval()
         if self.verbose:
             for m in [self.local_encoder, self.model]:
@@ -463,8 +463,9 @@ class FlowInference:
         # Generation options, read at every step. past_seconds: how much of the past is attended (None: all of the
         # memory the model was built for, 0: none); solver, schedule and cfg_mode: SCAPES.auxiliar.ode_solvers.
         self.past_seconds: Optional[float] = None
-        self.solver, self.schedule, self.cfg_mode = "euler", "uniform", "all"
+        self.solver, self.schedule, self.cfg_mode = "euler", "early", "all"
         self._enc_cache: Dict[int, Any] = {}      # atoms: encoded past of each atom of the timeline, by index
+        self.timer = StepTimer(device)            # off by default; timer.enabled = True gives the time of each phase of a step
 
     # The codec and CLAP are loaded at first use
     @property
@@ -681,30 +682,24 @@ class FlowInference:
             del self._enc_cache[k]
         return e
 
-    # Atoms: the M previous atoms -> encoded past [1, M, T', d]; the missing (before the start) and the ones the knob drops
-    # (the oldest) are the null embedding, as in training.
+    # Atoms: the M previous atoms -> encoded past [1, M, T', d + 1]. The missing ones (before the start) and the ones the knob
+    # drops (the oldest) are not attended: zeros stand in and the flag channel (the last one) says so, as in training.
     def _atoms_past(self, timeline, t, past_seconds=None):
         g = self.geom
         M = g.memory_units
         keep = self.past_kept(past_seconds)
-        num_nulls = max(M - t, M - keep, 0)
-        num_nulls = min(num_nulls, M)
-        mask_mode = self.model.past_mode == "mask"
-        if num_nulls == M:
-            real = None
-        else:
-            real = torch.stack([self._encoded_atom(timeline, i) for i in range(t - M + num_nulls, t)], 0).unsqueeze(0)
-        if num_nulls == 0:
-            return (self._flagged(real, 0), None) if mask_mode else (real, None)
-        if mask_mode:       # the dropped atoms are not attended: zeros stand in, the flag channel says so
-            T = real.size(2) if real is not None else self.geom.unit_frames
-            filler = torch.zeros(1, num_nulls, T, self.model.null_past_embed.size(-1), device=self.device)
-            enc = filler if real is None else torch.cat([filler, real], 1)
-            return self._flagged(enc, num_nulls), None
-        nulls = self.model.null_past_embed.expand(1, num_nulls, -1, -1)
-        return (nulls if real is None else torch.cat([nulls, real], 1)), None
+        num_masked = min(max(M - t, M - keep, 0), M)
+        real = None
+        if num_masked < M:
+            real = torch.stack([self._encoded_atom(timeline, i) for i in range(t - M + num_masked, t)], 0).unsqueeze(0)
+        if num_masked == 0:
+            return self._flagged(real, 0), None
+        T = real.size(2) if real is not None else self.geom.unit_frames
+        filler = torch.zeros(1, num_masked, T, self.model.sink.size(-1), device=self.device)
+        enc = filler if real is None else torch.cat([filler, real], 1)
+        return self._flagged(enc, num_masked), None
 
-    # mask mode: the encoded past [1, N, T, d] with the flag channel (1 for the first n_masked units)
+    # The encoded past [1, N, T, d] with the flag channel (1 for the first n_masked units)
     def _flagged(self, enc, n_masked):
         flag = torch.zeros(*enc.shape[:3], 1, device=enc.device, dtype=enc.dtype)
         flag[:, :n_masked] = 1
@@ -727,10 +722,7 @@ class FlowInference:
             past[..., :masked_n] = 0
         encoded_past = self.local_encoder(past.unsqueeze(1))              # [1, 1, W, d_model]
         masked = (torch.arange(W, device=self.device) < masked_n).view(1, 1, W, 1)
-        if self.model.past_mode == "mask":
-            encoded_past = torch.cat([encoded_past, masked.to(encoded_past.dtype)], -1)
-        elif masked_n > 0:
-            encoded_past = torch.where(masked, self.model.null_past_embed[:, :, :W], encoded_past)
+        encoded_past = torch.cat([encoded_past, masked.to(encoded_past.dtype)], -1)
         prefix = past[..., -o:].transpose(1, 2).contiguous() if o > 0 else None
         return encoded_past, prefix
 
@@ -740,6 +732,7 @@ class FlowInference:
     @torch.no_grad()
     def generate_step(self, timeline: List[Dict[str, Any]], t: int, NFE: int = 32, cfg_scale: float = 1.0):
         g = self.geom
+        self.timer.reset()
         if g.mode == "autoregressive":
             encoded_past, prefix = self._ar_past(timeline, t, self.past_seconds)
         else:
@@ -750,6 +743,7 @@ class FlowInference:
             context = context.unsqueeze(0)
 
         x0 = torch.randn(1, g.unit_frames, g.frame_dim, device=self.device)
+        self.timer.lap("past")
 
         pred = self.model.generate(
             x0=x0,
@@ -761,6 +755,7 @@ class FlowInference:
             solver=self.solver,
             schedule=self.schedule,
             cfg_mode=self.cfg_mode,
+            timer=self.timer,
         )
 
         timeline[t]["atom_generated"] = pred.transpose(1, 2)

@@ -17,7 +17,7 @@ def _model():
 
 def test_cached_attention_equals_multihead_attention():
     m = _model()
-    past = torch.randn(1, 4, 5, 32)
+    past = torch.cat([torch.randn(1, 4, 5, 32), torch.zeros(1, 4, 5, 1)], -1)      # + the mask flag channel
     x, ctx, s = torch.randn(1, 5, 7), torch.randn(1, 16), torch.full((1, 1), 0.3)
     with torch.no_grad():
         mem, _ = m.prepare_memory(past)
@@ -28,7 +28,7 @@ def test_cached_attention_equals_multihead_attention():
 
 def test_batched_guidance_equals_two_passes():
     m = _model()
-    past = torch.randn(1, 4, 5, 32)
+    past = torch.cat([torch.randn(1, 4, 5, 32), torch.zeros(1, 4, 5, 1)], -1)      # + the mask flag channel
     x, ctx, s = torch.randn(1, 5, 7), torch.randn(1, 16), torch.full((1, 1), 0.6)
     with torch.no_grad():
         mem, _ = m.prepare_memory(past)
@@ -71,10 +71,10 @@ def test_first_half_guidance_rounds_up():
     assert seen == [True] * 4
 
 
-def _mask_model():
+def _mask_model():  # same model; kept as a separate seed
     torch.manual_seed(1)
     m = FlowModel(frame_dim=7, context_vector_dim=16, num_past_atoms=4, frames_per_atom=5, d_model=32, nhead=4,
-                  num_layers=2, dim_feedforward=64, past_mode="mask").eval()
+                  num_layers=2, dim_feedforward=64).eval()
     for p in m.parameters():
         torch.nn.init.normal_(p, std=0.05) if p.dim() > 1 else None
     return m

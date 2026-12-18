@@ -181,11 +181,9 @@ class FlowModel(nn.Module):
         dim_feedforward: int = 1024,
         memory_frames: Optional[int] = None,
         device=None,
-        past_mode: str = "null",
         **kwargs
     ):
         if config is not None:
-            past_mode = getattr(config, "past_mode", past_mode)
             d_model = config.d_model
             nhead = config.nhead
             num_layers = config.num_layers
@@ -199,15 +197,10 @@ class FlowModel(nn.Module):
             memory_frames = frames_per_atom
         self.memory_frames = memory_frames
 
-        # past_mode "null": the dropped (oldest) past is the learned null embedding. "mask": it is not attended at all (a key
-        # mask in training, the tokens removed in generation); one learned sink token always stays, so that no past is possible.
-        # In "mask" mode the encoded past carries a flag channel (1 = masked) after its d_model channels.
-        if past_mode not in ("null", "mask"):
-            raise ValueError(f"past_mode must be 'null' or 'mask', got {past_mode!r}")
-        self.past_mode = past_mode
-        if past_mode == "mask":
-            self.sink = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
-        self.null_past_embed = nn.Parameter(torch.randn(1, 1, memory_frames, d_model) * 0.02)
+        # The past is attended through a key mask: the oldest tokens can be masked in training and are removed in generation.
+        # One learned sink token always stays, so that no past at all is possible. The encoded past carries a flag channel
+        # (1 = masked) after its d_model channels.
+        self.sink = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
 
         self.memory_pos_enc = MemoryPositionalEncoding(
             d_model=d_model,
@@ -226,10 +219,8 @@ class FlowModel(nn.Module):
             device=device
         )
 
-    # -> (memory [B, L, d], key padding mask [B, L] or None)
+    # -> (memory [B, 1 + L, d] with the sink first, key padding mask [B, 1 + L])
     def prepare_memory(self, encoded_past: torch.Tensor):
-        if self.past_mode != "mask":
-            return self.memory_pos_enc(encoded_past), None
         flag, encoded_past = encoded_past[..., -1], encoded_past[..., :-1]
         memory = self.memory_pos_enc(encoded_past)
         B = memory.size(0)
@@ -271,11 +262,12 @@ class FlowModel(nn.Module):
     # prefix: None or [B, o, frame_dim], clean frames fed before x at every vector-field evaluation (AR fallback).
     # x0 and the result are [B, U, frame_dim]; prefix=None is V1's behaviour.
     # solver / schedule / cfg_mode: see SCAPES.auxiliar.ode_solvers (defaults: Euler, uniform steps, guidance on every step).
+    # timer: an optional StepTimer (SCAPES.auxiliar.step_timer), lapped after the memory is ready and after the integration.
     @torch.no_grad()
     def generate(self, x0, encoded_past, clap_context, max_nfe=16, cfg_scale=1.0, prefix=None,
-                 solver="euler", schedule="uniform", cfg_mode="all"):
+                 solver="euler", schedule="uniform", cfg_mode="all", timer=None):
         memory, pad = self.prepare_memory(encoded_past)
-        if pad is not None and pad.any():       # masked tokens are the oldest ones: remove them (the same softmax, fewer tokens)
+        if pad.any():       # masked tokens are the oldest ones: remove them (the same softmax, fewer tokens)
             if memory.size(0) != 1:
                 raise NotImplementedError("generation with a masked past needs batch 1")
             keep = int((~pad[0]).sum()) - 1                # real tokens kept (the sink is not one)
@@ -287,4 +279,9 @@ class FlowModel(nn.Module):
             'cfg_scale': cfg_scale,
             'prefix': prefix
         }
-        return integrate(self.vector_field, x0, context_dict, nfe=max_nfe, solver=solver, schedule=schedule, cfg_mode=cfg_mode)
+        if timer is not None:
+            timer.lap("memory")
+        out = integrate(self.vector_field, x0, context_dict, nfe=max_nfe, solver=solver, schedule=schedule, cfg_mode=cfg_mode)
+        if timer is not None:
+            timer.lap("ode")
+        return out

@@ -304,7 +304,6 @@ class TrainingConfig:
     batch_size: Union[int, str] = "auto"   # "auto": from the free GPU memory (on CPU: 128)
     learning_rate: float = 1e-4
     past_dropout: float = 0.5
-    past_mode: str = "null"      # model.past_mode: "null" (dropped past = null embedding) or "mask" (not attended)
     conditioning_dropout: float = 0.2
     audio_val_freq: int = 15
     val_nfe: int = 16
@@ -343,7 +342,6 @@ _TRAINING_GIN_MAP = [
     (["model", "size"], "size"),
     (["model", "d_model"], "d_model"),
     (["model", "nhead"], "nhead"),
-    (["model", "past_mode"], "past_mode"),
     (["model", "num_layers"], "num_layers"),
     (["model", "dim_feedforward"], "dim_feedforward"),
     (["local_encoder", "hidden_dim"], "local_encoder_hidden_dim"),
