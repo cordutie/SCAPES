@@ -87,6 +87,41 @@ jupyter notebook quickstart/tutorial_simplified.ipynb
 
 The simplified tutorial calls two functions from [`quickstart/wrappers.py`](quickstart/wrappers.py): `data_preparation` and `training_loop`. Each reads one config file and a build folder (`dataset/` and `models/<size>_<ms>ms/`) and runs the step.
 
+## Models, the studio and the demo
+
+SCAPES is released with six ready models, one per dataset and codec: `{microtex, objets_sonores, glitchi}_{music2latent, spectrostream}_small_10hz_500ms`
+(small flow model, 10 Hz conditioning, 0.5 s of memory), each with a **surrogate decoder** (`decoder.pt`, a small causal ConvNeXt that imitates
+the codec decoder and is much lighter). They are in [cordutie/SCAPES-models](https://huggingface.co/cordutie/SCAPES-models).
+The interactive side lives in two other repositories: [SCAPES-studio](https://github.com/cordutie/SCAPES-studio) (the GUI: Live, real time, and
+Score, offline) and [SCAPES-demo](https://huggingface.co/spaces/cordutie/SCAPES-demo) (the Hugging Face Space that runs the studio).
+
+## How generation works
+
+1. The audio is cut into **atoms** by a codec (`encodec24`, `spectrostream`, `encodec48` or `music2latent`).
+2. Each atom is conditioned on a CLAP embedding (through an atlas of the data, when `GUI = True`).
+3. A flow-matching transformer turns noise into the next atom. Its **memory** is the previous atoms: a local encoder encodes each one and the
+   transformer reads them by cross-attention. In training each past atom is replaced by a learned **null embedding** with probability
+   `training.past_dropout` (0.25), so the model also works with no past.
+4. Generation integrates the flow with Euler steps (4 by default, the `early` step schedule), with classifier-free guidance (CFG 3 by default).
+   The keys and values of the memory are computed once per atom, and the guided and unguided passes run as one batch.
+5. The latents go back to audio through the codec decoder or the surrogate decoder.
+
+`FlowInference` exposes `solver` (euler, midpoint, heun, rk4), `schedule` (uniform, late, early, cosine), `cfg_mode` (`all`, or `first_half` to guide
+only the first half of the steps), `past_seconds` (shorten the attended past) and `timer` (a `StepTimer` with the time of each phase of a step).
+
+## History and what we learned
+
+| Version | What it brought |
+|---|---|
+| 0.1 to 0.3 | the model, the pipeline, the tutorials, the packer for the GUI and the atlas |
+| 0.4.0 | decoder surrogates for music2latent and SpectroStream, their training code and tests |
+| 0.5.0 | **masked past** (oldest atoms hidden in training, a sink token, a past knob) and 2 s of memory. **Dropped**: on sounds with long patterns (bird chirps) it sounded clearly worse than the 0.5 s models, although KAD (CLAP-based distance) did not show it. The code is only in the git history (`1df64ec`) |
+| 0.6.0 | **current**. The null-embedding past again, with the faster generation (cached cross-attention, batched CFG, solvers, schedules, step timer) |
+
+Findings from the evaluation (KAD, 12 files per dataset, wide error bars): Euler is best at a fixed budget of function calls; the `early`
+schedule is about 5 % better and free; guidance matters (off is 18 to 27 % worse); 3 steps are close to 6. **KAD missed the loss of long patterns:
+listen to results.** A longer memory should probably be trained with the whole past kept or dropped (all or nothing), not with partial masks.
+
 ## Documentation
 
 The generation modes (`encodec24`, `spectrostream`, `encodec48`, `music2latent`), their settings (`codec`, `conditioning_rate`, `conditioning_memory_seconds`) and their geometry are described in [docs/generation_modes.html](docs/generation_modes.html).
