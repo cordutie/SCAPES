@@ -365,12 +365,12 @@ class FlowTrainer:
         context = batch["target_semantic"].to(self.device)
         return past_memory, present_target, context
 
-    # Past -> (encoded past [B, M, T', d_model + 1], prefix [B, o, C] or None); the last channel is the mask flag (1 = not attended).
-    # train=True: past noise (latent channels), then past dropout (AR: frames zeroed before LocalEncoder; atoms: V1 rule);
-    # the dropped units/frames are flagged and the transformer does not attend them. The AR prefix is the last o frames of the
-    # past after noise and masking (zeros where masked).
-    # empty_past=True: every unit/frame is masked and the prefix is zero (past-usage test).
-    def _encode_past(self, past_memory, train=False, empty_past=False):
+    # Past -> (encoded past [B, M, T', d_model], prefix [B, o, C] or None).
+    # train=True: past noise (latent channels), then past dropout (AR: frames zeroed before LocalEncoder; atoms: V1 rule),
+    # and the masked units/frames of the encoded past are replaced by the null embedding. The AR prefix is the last o frames
+    # of the past after noise and masking (zeros where masked), never the null embedding (R2-C5).
+    # null_past=True: every unit/frame is the null embedding and the prefix is zero (B8 falsifier).
+    def _encode_past(self, past_memory, train=False, null_past=False):
         pm = past_memory
         B, N, C, T = pm.shape
         ar = self.mode == "autoregressive"
@@ -379,15 +379,15 @@ class FlowTrainer:
             n_noisy = C - int(self.has_scale)
             pm = torch.cat([apply_past_noise(pm[:, :, :n_noisy], self.past_noise), pm[:, :, n_noisy:]], dim=2)
 
-        mask = torch.zeros(B, T if ar else N, dtype=torch.bool, device=pm.device)
-        if empty_past:
-            mask = torch.ones_like(mask)
+        mask = None
+        if null_past:
+            mask = torch.ones(B, T if ar else N, dtype=torch.bool, device=pm.device)
         elif train and self.past_dropout > 0:
             if ar:
                 mask = past_dropout_frame_mask(B, T, self.unit_frames, self.past_dropout, device=pm.device)
             else:
                 mask = past_dropout_mask(B, N, self.past_dropout, device=pm.device)
-        if ar:
+        if ar and mask is not None:
             pm = pm * (~mask)[:, None, None, :].to(pm.dtype)
 
         prefix = None
@@ -395,8 +395,10 @@ class FlowTrainer:
             prefix = pm[:, -1, :, -self.prefix_frames:].transpose(1, 2).contiguous()
 
         encoded_past = self.local_encoder(pm)
-        m = mask[:, None, :, None] if ar else mask[:, :, None, None]
-        return torch.cat([encoded_past, m.expand(-1, -1, encoded_past.size(2), 1).to(encoded_past.dtype)], -1), prefix
+        if mask is not None:
+            m = mask[:, None, :, None] if ar else mask[:, :, None, None]
+            encoded_past = torch.where(m, self.model.null_past_embed[:, :, :encoded_past.size(2)], encoded_past)
+        return encoded_past, prefix
 
     def _plot_and_save_losses(self, current_epoch):
         has_val = self.val_loader is not None
@@ -569,9 +571,9 @@ class FlowTrainer:
     # Deterministic validation loss (design D17). Sample i gets x0 from a generator seeded with its dataset index and is
     # evaluated at 4 stratified s values; the loss is the mean over samples and s. Returns
     # (total, latent, scale, per_file), per_file = {filename: total loss over the samples of that file}.
-    # empty_past=True masks the whole past (past-usage test). CPU and CUDA RNG are left unchanged.
+    # null_past=True replaces the whole past by the null embedding (past-usage test). CPU and CUDA RNG are left unchanged.
     @torch.no_grad()
-    def _eval_loss(self, loader, empty_past=False):
+    def _eval_loss(self, loader, null_past=False):
         self.model.eval()
         self.local_encoder.eval()
         zero = torch.zeros((), device=self.device)
@@ -581,7 +583,7 @@ class FlowTrainer:
         with torch.random.fork_rng():
             for batch in loader:
                 past_memory, present_target, context = self._prepare_batch(batch)
-                encoded_past, prefix = self._encode_past(past_memory, train=False, empty_past=empty_past)
+                encoded_past, prefix = self._encode_past(past_memory, train=False, null_past=null_past)
 
                 # x0 per sample, from its own seed
                 U, P = present_target.shape[1:]
@@ -621,12 +623,12 @@ class FlowTrainer:
         self._last_val_per_file = per_file
         return total, lat, sca
 
-    # Deterministic val loss of a subset with the real past and with the whole past masked.
+    # Deterministic val loss of a subset with the real past and with the whole past replaced by the null embedding.
     def evaluate_past_usage(self, subset) -> dict:
         loader = DataLoader(subset, batch_size=self.batch_size, shuffle=False)
         l_real = self._eval_loss(loader)[0]
-        l_empty = self._eval_loss(loader, empty_past=True)[0]
-        return {"L_real": l_real, "L_empty": l_empty, "ratio": l_real / l_empty}
+        l_null = self._eval_loss(loader, null_past=True)[0]
+        return {"L_real": l_real, "L_null": l_null, "ratio": l_real / l_null}
 
     # Teacher-forced validation audio: for each chosen file, consecutive units of its val region (train if it has none) are
     # predicted from the real past and rendered by inference/render.py (overlap-add for atoms, the streaming decoder for AR).

@@ -73,8 +73,7 @@ class TransformerLayer(nn.Module):
     def project_memory(self, memory: torch.Tensor):
         return project_memory(self.cross_attn, memory)
 
-    def forward(self, x: torch.Tensor, memory: Optional[torch.Tensor], cond: torch.Tensor, kv=None,
-                memory_pad: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, memory: Optional[torch.Tensor], cond: torch.Tensor, kv=None) -> torch.Tensor:
         x_norm = self.norm1(x, cond)
         attn_out, _ = self.self_attn(x_norm, x_norm, x_norm)
         x = x + attn_out
@@ -83,7 +82,7 @@ class TransformerLayer(nn.Module):
         if kv is not None:      # generation: keys and values of the memory, projected once per unit
             cross_out = attend_cached(self.cross_attn, x_norm, kv)
         else:
-            cross_out, _ = self.cross_attn(x_norm, memory, memory, key_padding_mask=memory_pad)
+            cross_out, _ = self.cross_attn(x_norm, memory, memory)
         x = x + cross_out
 
         x_norm = self.norm3(x, cond)
@@ -141,7 +140,6 @@ class VectorField(nn.Module):
         context_vector: torch.Tensor,
         s: torch.Tensor,
         kv_cache=None,
-        memory_pad: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         B, T_new, _ = noisy_target.shape
 
@@ -155,8 +153,7 @@ class VectorField(nn.Module):
         x = x_fake_4d.squeeze(1)
 
         for i, layer in enumerate(self.layers):
-            x = layer(x, memory=precomputed_memory, cond=cond, kv=None if kv_cache is None else kv_cache[i],
-                      memory_pad=memory_pad)
+            x = layer(x, memory=precomputed_memory, cond=cond, kv=None if kv_cache is None else kv_cache[i])
 
         x = self.final_norm(x, cond)
         velocity_field = self.output_proj(x)
@@ -197,10 +194,7 @@ class FlowModel(nn.Module):
             memory_frames = frames_per_atom
         self.memory_frames = memory_frames
 
-        # The past is attended through a key mask: the oldest tokens can be masked in training and are removed in generation.
-        # One learned sink token always stays, so that no past at all is possible. The encoded past carries a flag channel
-        # (1 = masked) after its d_model channels.
-        self.sink = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
+        self.null_past_embed = nn.Parameter(torch.randn(1, 1, memory_frames, d_model) * 0.02)
 
         self.memory_pos_enc = MemoryPositionalEncoding(
             d_model=d_model,
@@ -219,24 +213,18 @@ class FlowModel(nn.Module):
             device=device
         )
 
-    # -> (memory [B, 1 + L, d] with the sink first, key padding mask [B, 1 + L])
-    def prepare_memory(self, encoded_past: torch.Tensor):
-        flag, encoded_past = encoded_past[..., -1], encoded_past[..., :-1]
-        memory = self.memory_pos_enc(encoded_past)
-        B = memory.size(0)
-        pad = torch.cat([torch.zeros(B, 1, dtype=torch.bool, device=memory.device), flag.flatten(1) > 0.5], 1)
-        return torch.cat([self.sink.expand(B, -1, -1), memory], 1), pad
+    def prepare_memory(self, encoded_past: torch.Tensor) -> torch.Tensor:
+        return self.memory_pos_enc(encoded_past)
 
     def forward(self, x_t, s, context_vector, encoded_past):
-        memory, pad = self.prepare_memory(encoded_past)
-        return self.transformer(x_t, memory, context_vector, s, memory_pad=pad)
+        precomputed_memory = self.prepare_memory(encoded_past)
+        return self.transformer(x_t, precomputed_memory, context_vector, s)
 
     # context_dict: memory, kv (cached keys/values of the memory), clap, cfg_scale, cfg_active (False: this call skips the
     # unconditional pass), prefix. The conditional and the unconditional pass run as one batch of 2.
     def vector_field(self, x, s, context_dict):
         memory = context_dict['memory']
         kv = context_dict.get('kv')
-        pad = context_dict.get('pad')
         clap_context = context_dict['clap']
         cfg_scale = context_dict.get('cfg_scale', 1.0)   # 1.0: guidance off
         use_cfg = cfg_scale != 1.0 and context_dict.get('cfg_active', True)
@@ -250,12 +238,11 @@ class FlowModel(nn.Module):
             o = 0
 
         if not use_cfg:
-            return self.transformer(x, memory, clap_context, s, kv_cache=kv, memory_pad=pad)[:, o:]
+            return self.transformer(x, memory, clap_context, s, kv_cache=kv)[:, o:]
 
         B = x.size(0)
         out = self.transformer(torch.cat([x, x], 0), memory, torch.cat([clap_context, torch.zeros_like(clap_context)], 0),
-                               torch.cat([s, s], 0), kv_cache=kv,
-                               memory_pad=None if pad is None else torch.cat([pad, pad], 0))[:, o:]
+                               torch.cat([s, s], 0), kv_cache=kv)[:, o:]
         v_cond, v_uncond = out[:B], out[B:]
         return v_uncond + cfg_scale * (v_cond - v_uncond)
 
@@ -266,12 +253,8 @@ class FlowModel(nn.Module):
     @torch.no_grad()
     def generate(self, x0, encoded_past, clap_context, max_nfe=16, cfg_scale=1.0, prefix=None,
                  solver="euler", schedule="uniform", cfg_mode="all", timer=None):
-        memory, pad = self.prepare_memory(encoded_past)
-        if pad.any():       # masked tokens are the oldest ones: remove them (the same softmax, fewer tokens)
-            if memory.size(0) != 1:
-                raise NotImplementedError("generation with a masked past needs batch 1")
-            keep = int((~pad[0]).sum()) - 1                # real tokens kept (the sink is not one)
-            memory = torch.cat([memory[:, :1], memory[:, memory.size(1) - keep:]], 1)
+        memory = self.prepare_memory(encoded_past)
+
         context_dict = {
             'memory': memory,
             'kv': self.transformer.project_memory(memory),

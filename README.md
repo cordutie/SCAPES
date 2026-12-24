@@ -51,7 +51,7 @@ SCAPES can also be installed as a package, for example by the demos. Install PyT
 
 ```bash
 pip install "audio_codec_wrappers @ git+https://github.com/cordutie/audio_codec_wrappers"
-pip install "scapes[atlas] @ git+https://github.com/cordutie/SCAPES@v0.5.0"
+pip install "scapes[atlas] @ git+https://github.com/cordutie/SCAPES@v0.6.0"
 ```
 
 The package lists only the libraries without a special build. `msclap` (installed with `--no-deps`) and the jax set of SpectroStream are still installed as in the steps above.
@@ -60,10 +60,10 @@ Version 0.4.0 adds fast decoder surrogates (`SCAPES/models/decoder_surrogates`):
 music2latent and SpectroStream decoders at run time. A model uses one when it has a `decoder.pt` in its folder; the
 training code and its tests are in the same package.
 
-Version 0.5.0 makes generation faster and the past a knob: cached cross-attention, batched guidance, ODE solvers and step schedules
-(`SCAPES/auxiliar/ode_solvers.py`), and 2 s of memory by default. The past is always attended through a key mask (oldest atoms dropped
-in training, removed in generation, one learned sink token), so the seconds of past can be chosen at run time. Models of earlier versions
-do not load: retrain them.
+Version 0.6.0 makes generation faster: cached cross-attention keys and values, batched guidance, ODE solvers (Euler by default)
+and step schedules ("early" by default), a past-attention option in seconds and a per-phase step timer (`inference.timer`).
+The past is the learned null embedding, with the memory length fixed by `conditioning_memory_seconds` in the config. The masked
+past of 0.5.0 was dropped: it sounded worse on sounds with long patterns.
 
 Check that the installation works:
 
