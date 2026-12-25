@@ -112,8 +112,10 @@ def test_export_and_codec(tmp_path, tiny_decoder):
         want = compensation(AtomSpec(), "linear") * model.decode_stereo(z).clamp(-1, 1)
     torch.testing.assert_close(y[..., 16384:], want, atol=1e-6, rtol=0)
     assert torch.equal(codec.decode(z, scale=None, seed=7), y)
+    other = codec.decode(torch.randn(1, 128, 6))                          # the shared families also decode the 10 Hz atom length
+    assert other.shape[:2] == (1, 2) and torch.isfinite(other).all()
     with pytest.raises(ValueError):
-        codec.decode(torch.randn(1, 128, 6))
+        codec.decode(torch.randn(1, 128, 3))                              # a length that is not an atom length
 
     export_decoder(ckpt, path, window="equal_power")                     # our own file may be replaced
     assert SurrogateCodec(path).meta["window"] == "equal_power"
